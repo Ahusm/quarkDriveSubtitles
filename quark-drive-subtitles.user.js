@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         夸克网盘网页字幕增强
 // @namespace    local.quark.drive.subtitles
-// @version      0.1.3
+// @version      0.1.4
 // @description  原播放器内嵌 tx3g 字幕、外挂字幕、网盘字幕选择
 // @match        https://pan.quark.cn/*
 // @grant        GM_xmlhttpRequest
@@ -17,7 +17,37 @@
     const log=(...a)=>console.log('[夸克字幕]',...a);
     const cancelled=()=>Error('操作已取消');
     const validHost=url=>{const u=new URL(url);return u.protocol==='https:'&&(u.hostname==='quark.cn'||u.hostname.endsWith('.quark.cn'));};
-    function request(url,opts={}) {
+    // Only retry transient transport / HTTP failures, never cancellation or invalid data.
+    const transientStatus=n=>[408,425,429,500,502,503,504].includes(n);
+    function httpError(n,headers=''){
+        const e=Error(`HTTP ${n}`);e.retryable=transientStatus(n);
+        const value=headers?.match(/^retry-after:\s*([^\r\n]+)/im)?.[1]?.trim();
+        if(value){const t=/^\d+$/.test(value)?Number(value)*1000:Date.parse(value)-Date.now();if(Number.isFinite(t))e.retryAfter=Math.max(0,t);}
+        e.httpStatus=n;return e;
+    }
+    function networkError(msg){const e=Error(msg);e.retryable=true;return e;}
+    function waitRetry(ms,signal){return new Promise((resolve,reject)=>{
+        if(signal?.aborted){reject(cancelled());return;}
+        let timer;const abort=()=>{clearTimeout(timer);signal?.removeEventListener('abort',abort);reject(cancelled());};
+        signal?.addEventListener('abort',abort,{once:true});timer=setTimeout(()=>{signal?.removeEventListener('abort',abort);resolve();},ms);
+    });}
+    async function request(url,opts={}){
+        const id=Symbol('request'),max=(opts.method==null||opts.method==='GET'||opts.retryReadOnly===true)?2:0;
+        let retrying=false;
+        try{for(let i=0;;i++){
+            if(opts.signal?.aborted)throw cancelled();
+            try{return await requestOnce(url,opts);}catch(e){
+                if(opts.signal?.aborted)throw cancelled();
+                if(!e.retryable||i>=max)throw e;
+                // Do not violate a long server-requested cooldown by capping it downwards.
+                const delay=Math.max(e.retryAfter||0,(e.httpStatus===429?1500:500)*2**i);
+                if(delay>15000)throw e;
+                retrying=true;opts.onRetry?.(id,{attempt:i+1,max,delay,message:e.message});
+                await waitRetry(delay,opts.signal);
+            }
+        }}finally{if(retrying)opts.onRetry?.(id,null);}
+    }
+    function requestOnce(url,opts={}) {
         return new Promise((resolve,reject)=>{
             assert(validHost(url),'不支持的请求域名');
             const {signal,limit=MAX_SUB,expectedRange,method='GET',data,headers={}}=opts;
@@ -26,24 +56,25 @@
             const settle=(err,val)=>{if(done)return;done=true;signal?.removeEventListener('abort',abort);err?reject(err):resolve(val);};
             const abort=()=>{settle(cancelled());req?.abort();};
             signal?.addEventListener('abort',abort,{once:true});
-            const fail=msg=>{settle(Error(msg));req?.abort();};
+            const fail=err=>{settle(err instanceof Error?err:Error(err));req?.abort();};
             try {req=GM_xmlhttpRequest({method,url,data,headers,responseType:'arraybuffer',timeout:25000,
-                onreadystatechange(r){if(r.readyState===2&&r.status>0&&(expectedRange?r.status!==206:r.status<200||r.status>=300))fail(`HTTP ${r.status}`);},
+                onreadystatechange(r){if(r.readyState===2&&r.status>0&&(expectedRange?r.status!==206:r.status<200||r.status>=300))fail(httpError(r.status,r.responseHeaders));},
                 onprogress(r){if(r.loaded>limit)fail('响应超过大小限制');else if(!done)opts.onProgress?.(r.loaded,r.total>0?r.total:null);},
                 onload(r){try{
                     assert(!r.finalUrl||validHost(r.finalUrl),'响应跳转到非夸克域名');
+                    if(expectedRange?r.status!==206:r.status<200||r.status>=300)throw httpError(r.status,r.responseHeaders);
                     const bytes=new Uint8Array(r.response);assert(bytes.length<=limit,'响应超过大小限制');
                     if(expectedRange){const [start,end]=expectedRange;assert(r.status===206,`HTTP ${r.status}`);
                         const m=r.responseHeaders?.match(/^content-range:\s*bytes\s+(\d+)-(\d+)\/(\d+)\s*$/im);
                         assert(m&&+m[1]===start&&+m[2]===end&&+m[3]>end,'Content-Range 缺失或不匹配');assert(bytes.length===end-start+1,'Range 长度不符');
                     }else assert(r.status>=200&&r.status<300,`HTTP ${r.status}`);
                     settle(null,bytes);
-                }catch(e){settle(e);}},onerror:()=>settle(Error('网络请求失败')),ontimeout:()=>settle(Error('请求超时')),onabort:()=>settle(cancelled())});}catch(e){settle(e);}
+                }catch(e){settle(e);}},onerror:()=>settle(networkError('网络请求失败')),ontimeout:()=>settle(networkError('请求超时')),onabort:()=>settle(cancelled())});}catch(e){settle(e);}
         });
     }
     async function readRange(source,start,end,valid=()=>true){
         assert(valid()&&Number.isSafeInteger(start)&&Number.isSafeInteger(end)&&start>=0&&end>=start,'无效 Range 或播放源已变化');
-        const a=await request(source.url,{headers:{Range:`bytes=${start}-${end}`},expectedRange:[start,end],limit:end-start+1,signal:source.signal});
+        const a=await request(source.url,{headers:{Range:`bytes=${start}-${end}`},expectedRange:[start,end],limit:end-start+1,signal:source.signal,onRetry:source.onRetry});
         assert(valid(),'播放源已变化');return a;
     }
     const cc = (v, p) => String.fromCharCode(...new Uint8Array(v.buffer, v.byteOffset + p, 4));
@@ -291,11 +322,11 @@
         }assert(out.length,'未识别到有效字幕');assert(out.length<=50000,'字幕数量超限');return out.sort((a,b)=>a.start-b.start);
     }
     const API='https://drive-pc.quark.cn/1/clouddrive';
-    async function api(path,params,signal,body){const url=new URL(API+path);for(const [k,v] of Object.entries({pr:'ucpro',fr:'pc',uc_param_str:'',...params}))url.searchParams.set(k,v);const bytes=await request(url.href,{signal,method:body?'POST':'GET',data:body?JSON.stringify(body):undefined,headers:body?{'Content-Type':'application/json'}:{}});const j=JSON.parse(new TextDecoder().decode(bytes));assert(j.status===200&&j.data,'网盘接口返回异常');return j;}
+    async function api(path,params,signal,body,onRetry){const url=new URL(API+path);for(const [k,v] of Object.entries({pr:'ucpro',fr:'pc',uc_param_str:'',...params}))url.searchParams.set(k,v);const bytes=await request(url.href,{signal,method:body?'POST':'GET',data:body?JSON.stringify(body):undefined,headers:body?{'Content-Type':'application/json'}:{},onRetry,retryReadOnly:path==='/file/download'});const j=JSON.parse(new TextDecoder().decode(bytes));assert(j.status===200&&j.data,'网盘接口返回异常');return j;}
     const supported=name=>/\.(srt|vtt|ass|ssa)$/i.test(name);
     const currentFid=()=>location.hash.match(/\/video\/([\da-f]{32})(?:[/?#]|$)/i)?.[1]||'';
     async function listFolder(fid,signal){let out=[];const seen=new Set();for(let page=1;page<=100;page++){const j=await api('/file/sort',{pdir_fid:fid,_page:page,_size:100,_fetch_total:1,_sort:'file_type:asc,file_name:asc'},signal);const a=j.data.list;assert(Array.isArray(a),'目录数据异常');let fresh=0;for(const f of a){if(!seen.has(f.fid)){seen.add(f.fid);out.push(f);fresh++;}}const total=j.metadata?._total??j.data.metadata?._total;if(!a.length||!fresh||(total!=null&&out.length>=Number(total))||(total==null&&a.length<100))return out;if(page===100)throw Error('目录分页超限');}return out;}
-    async function cloudFile(fid,signal,onProgress){assert(/^[\da-f]{32}$/i.test(fid),'无效文件 ID');const j=await api('/file/download',{fids:fid},signal,{fids:[fid]});const url=j.data[0]?.download_url;assert(url,'未返回字幕下载地址');return request(url,{signal,onProgress});}
+    async function cloudFile(fid,signal,onProgress,onRetry){assert(/^[\da-f]{32}$/i.test(fid),'无效文件 ID');const j=await api('/file/download',{fids:fid},signal,{fids:[fid]},onRetry);const url=j.data[0]?.download_url;assert(url,'未返回字幕下载地址');return request(url,{signal,onProgress,onRetry});}
     function matching(name,files){const base=name.replace(/\.[^.]+$/,'').toLowerCase();return files.filter(f=>supported(f.file_name)&&[base,base+'.',base+'_',base+'-'].some((x,i)=>i===0?f.file_name.replace(/\.[^.]+$/,'').toLowerCase()===x:f.file_name.toLowerCase().startsWith(x)));}
     // OpenCC.js is loaded and cached by Tampermonkey through @require.
     // Use standard Traditional Chinese rather than regional vocabulary conversion.
@@ -334,21 +365,24 @@
     // One progress owner per operation; stale callbacks cannot replace a newer operation.
     function progressStart(s,key,label,kind=key==='metadata'?'embedded':'external'){const token={label,done:0,total:null,kind};s.progress??=new Map();s.progress.set(key,token);showProgress(s);return token;}
     function progressUpdate(s,key,token,label,done,total){if(!active(s)||s.progress?.get(key)!==token)return;Object.assign(token,{label,done,total});showProgress(s);}
+    function progressRetry(s,key,token,id,event){if(!token||!active(s)||s.progress?.get(key)!==token)return;token.retries??=new Map();if(event)token.retries.set(id,event);else token.retries.delete(id);showProgress(s);}
     function progressEnd(s,key,token){if(s.progress?.get(key)!==token)return;s.progress.delete(key);showProgress(s);}
     function showProgress(s){if(session!==s||!host)return;
         const tasks=[...s.progress?.values()||[]];
         for(const kind of ['embedded','external']){
             const item=host.shadowRoot.querySelector(`.parent[data-kind="${kind}"]`);if(!item)continue;
             const small=item.querySelector('small'),task=tasks.filter(t=>t.kind===kind).at(-1);
-            if(!task){small.textContent=item.dataset.value?item.dataset.value+' ›':'›';item.removeAttribute('data-loading');item.removeAttribute('title');continue;}
+            if(!task){const failure=kind==='embedded'?(s.metaError||s.failedWindows?.size):s.cloudRetry;
+                small.textContent=failure?'加载失败 ›':item.dataset.value?item.dataset.value+' ›':'›';item.removeAttribute('data-loading');if(failure)item.title='加载失败，可在二级菜单重试';else item.removeAttribute('title');continue;}
             const known=Number.isFinite(task.total)&&task.total>0,pct=known?Math.max(0,Math.min(100,Math.floor(task.done/task.total*100))):null;
             const segment=task.label.match(/（(\d+\/\d+) 段）/);
             const stage=task.label.includes('索引')?'检测':'加载';
-            small.textContent=(segment?segment[1]+' ':stage+' ')+(known?pct+'%':'中…')+' ›';
-            item.dataset.loading='true';item.title=task.label+(known?` ${pct}%`:'');
+            const retry=[...task.retries?.values()||[]].sort((a,b)=>b.attempt-a.attempt)[0];
+            small.textContent=retry?`重试 ${retry.attempt}/${retry.max}${known?' '+pct+'%':''} ›`:(segment?segment[1]+' ':stage+' ')+(known?pct+'%':'中…')+' ›';
+            item.dataset.loading='true';item.title=task.label+(known?` ${pct}%`:'')+(retry?` · ${retry.message}，重试 ${retry.attempt}/${retry.max}`:'');
         }
     }
-    function stopSelection(s){s.progress?.delete('selection');showProgress(s);s.intent++;s.job?.abort();s.job=null;s.task=null;s.selection=null;s.ready=new Set();s.queued=null;s.externalCues=null;clearTrack(s);}
+    function stopSelection(s){s.progress?.delete('selection');showProgress(s);s.intent++;s.job?.abort();s.job=null;s.task=null;s.selection=null;s.failedWindows=new Map();s.cloudRetry=null;s.ready=new Set();s.queued=null;s.externalCues=null;clearTrack(s);}
     function clearTrack(s){if(s.track){s.track.mode='hidden';for(const cue of Array.from(s.track.cues||[]))s.track.removeCue(cue);s.track.mode='disabled';s.track=null;s.cueOriginal?.clear();}for(const [t,mode] of s.previous){if(t.mode==='disabled')t.mode=mode;}s.previous.clear();}
     function activate(s,key,label,language){stopSelection(s);s.job=new AbortController();s.selection=key;s.ready=new Set();
         for(const t of Array.from(s.video.textTracks||[])){if(t.mode==='showing'){s.previous.set(t,t.mode);t.mode='disabled';}}
@@ -357,27 +391,28 @@
     }
     function append(s,cues){const t=s.track;if(!t)return;for(const c of cues){const key=JSON.stringify([c.start,c.end,c.text]);if(s.cueKeys.has(key))continue;const start=Math.max(0,c.start+s.offset),end=c.end+s.offset;if(end<=start)continue;const body=cueText(c.text,prefs.conversion);const cue=new VTTCue(start,end,body);positionCue(cue,s.video);t.addCue(cue);s.cueOriginal.set(cue,c.text);s.cueKeys.add(key);}}
     function updateConversion(s){for(const [cue,raw] of s.cueOriginal||[]){cue.text=cueText(raw,prefs.conversion);positionCue(cue,s.video);}}
-    function refreshCues(s){if(!s.track)return;s.track.mode='hidden';for(const c of Array.from(s.track.cues||[]))s.track.removeCue(c);s.cueKeys.clear();s.cueOriginal?.clear();s.ready.clear();s.track.mode='showing';if(s.task){s.queued=true;s.windowAbort?.abort();}if(s.externalCues)append(s,s.externalCues);else {s.queued=null;void loadWindow(s,true);}}
-    async function metadata(s){if(s.meta)return s.meta;if(!s.metaPromise){s.metaPromise=(async()=>{status(s,'正在读取内嵌字幕索引…');const token=progressStart(s,'metadata','正在定位字幕索引…');try{assert(validHost(s.url),'当前播放源不是支持的 HTTP MP4');const {v}=await readMoov({url:s.url,signal:s.life.signal},()=>active(s),(done,total)=>progressUpdate(s,'metadata',token,'正在读取字幕索引',done,total));ensure(s);progressUpdate(s,'metadata',token,'正在解析字幕索引…',0,null);s.meta=parseMetadata(v);status(s,s.meta.tracks.length?`检测到 ${s.meta.tracks.length} 条内嵌字幕`:'未找到内嵌字幕');return s.meta;}finally{progressEnd(s,'metadata',token);}})().catch(e=>{s.metaPromise=null;if(active(s))status(s,`内嵌字幕检测失败：${e.message}`);throw e;});}return s.metaPromise;}
+    function refreshCues(s){if(!s.track)return;s.track.mode='hidden';for(const c of Array.from(s.track.cues||[]))s.track.removeCue(c);s.cueKeys.clear();s.cueOriginal?.clear();s.ready.clear();s.failedWindows?.clear();s.track.mode='showing';if(s.task){s.queued=true;s.windowAbort?.abort();}if(s.externalCues)append(s,s.externalCues);else {s.queued=null;void loadWindow(s,true);}}
+    async function metadata(s){if(s.meta)return s.meta;if(!s.metaPromise){s.metaError=null;s.metaPromise=(async()=>{status(s,'正在读取内嵌字幕索引…');const token=progressStart(s,'metadata','正在定位字幕索引…');try{assert(validHost(s.url),'当前播放源不是支持的 HTTP MP4');const {v}=await readMoov({url:s.url,signal:s.life.signal,onRetry:(id,event)=>progressRetry(s,'metadata',token,id,event)},()=>active(s),(done,total)=>progressUpdate(s,'metadata',token,'正在读取字幕索引',done,total));ensure(s);progressUpdate(s,'metadata',token,'正在解析字幕索引…',0,null);s.meta=parseMetadata(v);status(s,s.meta.tracks.length?`检测到 ${s.meta.tracks.length} 条内嵌字幕`:'未找到内嵌字幕');return s.meta;}finally{progressEnd(s,'metadata',token);}})().catch(e=>{s.metaPromise=null;if(active(s)){s.metaError=e.message;status(s,`内嵌字幕检测失败：${e.message}（可手动重试）`);}throw e;});}return s.metaPromise;}
     async function embedded(s,id){const intent=++s.intent;try{const m=await metadata(s);ensure(s);if(intent!==s.intent)return;const t=m.tracks.find(x=>x.id===id);assert(t&&t.codec==='tx3g','此字幕格式暂不支持');if(!s.indexes.has(id))s.indexes.set(id,indexTrack(m,t));activate(s,`embedded:${id}`,title(t),t.language);s.embeddedId=id;await loadWindow(s,true);}catch(e){if(active(s))status(s,e.message);}}
     async function loadWindow(s,force=false){if(!active(s)||!s.selection?.startsWith('embedded:')||!s.job)return;const job=s.job;const idx=s.indexes.get(s.embeddedId);if(!idx)return;
         const at=Math.max(0,s.video.currentTime-s.offset),win=Math.floor(at/WINDOW);const desired=[win];if(at%WINDOW>=WINDOW-25||force)desired.push(win+1);
-        const missing=desired.filter(x=>!s.ready.has(x));if(!missing.length)return;if(s.task){if(force&&!desired.every(x=>s.loading?.includes(x))){s.queued=true;s.windowAbort?.abort();}return;}
+        const missing=desired.filter(x=>!s.ready.has(x)&&!s.failedWindows?.has(x));if(!missing.length)return;if(s.task){if(force&&!desired.every(x=>s.loading?.includes(x))){s.queued=true;s.windowAbort?.abort();}return;}
         const ac=new AbortController();s.windowAbort=ac;s.loading=missing;const relay=()=>ac.abort();job.signal.addEventListener('abort',relay,{once:true});s.task=ac;
         const id=s.embeddedId;let cache=s.raw.get(id);if(!cache){cache=new Map();s.raw.set(id,cache);}
-        let token=null;try{for(const n of missing){if(ac.signal.aborted)throw cancelled();await extract({url:s.url,signal:ac.signal},idx,n*WINDOW,(n+1)*WINDOW,cache,(done,total)=>{if(!active(s)||s.job!==job||ac.signal.aborted||!total)return;if(!token)token=progressStart(s,'selection','正在加载字幕','embedded');progressUpdate(s,'selection',token,`正在加载字幕（${missing.indexOf(n)+1}/${missing.length} 段） · ${done}/${total} 请求`,done,total);},{at:Math.max(n*WINDOW,s.video.currentTime-s.offset),onBatch:batch=>{if(active(s)&&s.job===job&&!ac.signal.aborted)append(s,batch);}});if(!active(s)||s.job!==job||ac.signal.aborted)return;s.ready.add(n);}status(s,`${title(s.meta.tracks.find(x=>x.id===id))} · 已加载 ${s.cueKeys.size} 条`);}
-        catch(e){if(active(s)&&s.job===job&&!ac.signal.aborted){s.retryAt=Date.now()+10000;status(s,`字幕加载失败：${e.message}（稍后重试）`);}}
+        let token=null,failedWindow=null;try{for(const n of missing){failedWindow=n;if(ac.signal.aborted)throw cancelled();await extract({url:s.url,signal:ac.signal,onRetry:(id,event)=>progressRetry(s,'selection',token,id,event)},idx,n*WINDOW,(n+1)*WINDOW,cache,(done,total)=>{if(!active(s)||s.job!==job||ac.signal.aborted||!total)return;if(!token)token=progressStart(s,'selection','正在加载字幕','embedded');progressUpdate(s,'selection',token,`正在加载字幕（${missing.indexOf(n)+1}/${missing.length} 段） · ${done}/${total} 请求`,done,total);},{at:Math.max(n*WINDOW,s.video.currentTime-s.offset),onBatch:batch=>{if(active(s)&&s.job===job&&!ac.signal.aborted)append(s,batch);}});if(!active(s)||s.job!==job||ac.signal.aborted)return;s.ready.add(n);s.failedWindows?.delete(n);}if(!s.failedWindows?.size)status(s,`${title(s.meta.tracks.find(x=>x.id===id))} · 已加载 ${s.cueKeys.size} 条`);}
+        catch(e){if(active(s)&&s.job===job&&!ac.signal.aborted){s.failedWindows??=new Map();s.failedWindows.set(failedWindow,e.message);status(s,`字幕加载失败：${e.message}（可手动重试，已加载字幕保留）`);}}
         finally{if(token)progressEnd(s,'selection',token);job.signal.removeEventListener('abort',relay);if(s.task===ac){s.task=null;s.loading=null;if(s.queued&&active(s)&&s.job===job){s.queued=null;void loadWindow(s,true);}}}
     }
+    function retryWindow(s){if(!active(s)||!s.selection?.startsWith('embedded:'))return;s.failedWindows?.clear();status(s,'正在重试字幕加载…');if(s.task){s.queued=true;s.windowAbort?.abort();}else void loadWindow(s,true);}
     async function external(s,name,bytes,key,job=null){if(!active(s)||(job&&job!==s.job))return;assert(bytes.length<=MAX_SUB,'字幕文件超过 8 MiB');const cues=parseExternal(decodeFile(bytes,s.encoding),name);if(job){if(job!==s.job)return;clearTrack(s);}activate(s,key,name,'und');s.externalCues=cues;append(s,cues);status(s,`${name} · ${cues.length} 条`);}
     async function localFiles(s,files){let intent=++s.intent;for(const f of files){if(!active(s))return;if(!supported(f.name)){status(s,'仅支持 SRT/VTT/ASS/SSA');continue;}try{assert(f.size<=MAX_SUB,'字幕文件超过 8 MiB');const token=progressStart(s,'selection','正在读取本地字幕…');let bytes;try{bytes=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onprogress=e=>{if(s.intent===intent)progressUpdate(s,'selection',token,'正在读取本地字幕',e.loaded,e.lengthComputable?e.total:null);};reader.onload=()=>resolve(new Uint8Array(reader.result));reader.onerror=()=>reject(reader.error||Error('本地字幕读取失败'));reader.onabort=()=>reject(cancelled());reader.readAsArrayBuffer(f);});}finally{progressEnd(s,'selection',token);}ensure(s);if(s.intent!==intent)return;const key='local:'+Date.now()+':'+ ++s.localCount;s.local.set(key,{name:f.name,bytes});await external(s,f.name,bytes,key);intent=s.intent;}catch(e){if(active(s))status(s,e.message);}}}
     async function browse(s,fid=null,up=false){if(!active(s))return;s.browseJob?.abort();const ac=new AbortController();s.browseJob=ac;const valid=()=>active(s)&&s.browseJob===ac&&!ac.signal.aborted;try{s.browsing=true;s.browseLoading=true;status(s,'正在读取网盘目录…');if(!s.fileInfo&&s.fid){const j=await api('/file/info',{fid:s.fid,_fetch_full_path:0},ac.signal);if(!valid())return;s.fileInfo=j.data;}
         let target=fid??s.fileInfo?.pdir_fid??'0';
         if(up){const current=s.folder;if(!current||current==='0')return;let parent=s.folderParents.get(current);if(parent==null){const j=await api('/file/info',{fid:current,_fetch_full_path:0},ac.signal);if(!valid())return;parent=j.data?.pdir_fid;assert(parent!=null&&String(parent)!==current&&(/^[\da-f]{32}$/i.test(String(parent))||String(parent)==='0'),'无法获取当前目录的上一级目录');s.folderParents.set(current,String(parent));}target=parent;}
         target=String(target);const files=await listFolder(target,ac.signal);if(!valid())return;for(const f of files){if((f.dir||f.file_type===0)&&f.fid&&String(f.fid)!==target)s.folderParents.set(String(f.fid),target);}s.folder=target;s.files=files.filter(f=>f.dir||f.file_type===0||supported(f.file_name));s.matches=matching(s.fileInfo?.file_name||'',files);s.browsing=true;s.browseLoading=false;status(s,`目录：${s.files.length} 项`);}catch(e){if(valid()){s.browseLoading=false;status(s,`网盘读取失败：${e.message}`);}}finally{if(valid()&&s.browseLoading){s.browseLoading=false;render();}}}
-    async function loadCloud(s,f){let job,token;try{const key='cloud:'+f.fid;stopSelection(s);job=new AbortController();s.job=job;status(s,'正在下载字幕…');let bytes=s.cloud.get(key)?.bytes;if(!bytes){token=progressStart(s,'selection','正在下载网盘字幕…');bytes=await cloudFile(f.fid,job.signal,(done,total)=>progressUpdate(s,'selection',token,total?'正在下载网盘字幕':`正在下载网盘字幕 · ${(done/1024).toFixed(1)} KiB`,done,total));}if(!active(s)||s.job!==job)return;s.cloud.set(key,{name:f.file_name,bytes});await external(s,f.file_name,bytes,key,job);}catch(e){if(active(s)&&s.job===job&&!job?.signal.aborted)status(s,`网盘字幕失败：${e.message}`);}finally{if(token)progressEnd(s,'selection',token);}}
+    async function loadCloud(s,f){let job,token;try{const key='cloud:'+f.fid;stopSelection(s);job=new AbortController();s.job=job;status(s,'正在下载字幕…');let bytes=s.cloud.get(key)?.bytes;if(!bytes){token=progressStart(s,'selection','正在下载网盘字幕…');bytes=await cloudFile(f.fid,job.signal,(done,total)=>progressUpdate(s,'selection',token,total?'正在下载网盘字幕':`正在下载网盘字幕 · ${(done/1024).toFixed(1)} KiB`,done,total),(id,event)=>progressRetry(s,'selection',token,id,event));}if(!active(s)||s.job!==job)return;s.cloud.set(key,{name:f.file_name,bytes});await external(s,f.file_name,bytes,key,job);}catch(e){if(active(s)&&s.job===job&&!job?.signal.aborted){s.cloudRetry=f;status(s,`网盘字幕失败：${e.message}（可手动重试）`);}}finally{if(token)progressEnd(s,'selection',token);}}
     function init(v){if(session){session.video.removeAttribute('data-qds-styled');session.life.abort();session.browseJob?.abort();stopSelection(session);for(const [type,fn] of session.events)session.video.removeEventListener(type,fn);}if(!v){session=null;setOpen(false);closeDialog();host?.remove();return;}closeDialog();menuPage='main';const s={video:v,url:src(v),fid:currentFid(),life:new AbortController(),events:[],meta:null,metaPromise:null,indexes:new Map(),raw:new Map(),local:new Map(),cloud:new Map(),localCount:0,previous:new Map(),own:new Map(),offset:0,encoding:'auto',intent:0,status:'点击检测内嵌字幕或加载外挂字幕',files:[],matches:[],folderParents:new Map(),browsing:false,selection:null};session=s;
-        for(const type of ['seeking','seeked','play','ratechange','timeupdate']){const fn=()=>{if(type==='seeking')s.retryAt=0;if(type==='seeking'||Date.now()>(s.retryAt||0))void loadWindow(s,type==='seeking');};v.addEventListener(type,fn);s.events.push([type,fn]);}render();}
+        for(const type of ['seeking','seeked','play','ratechange','timeupdate']){const fn=()=>{void loadWindow(s,type==='seeking');};v.addEventListener(type,fn);s.events.push([type,fn]);}render();}
     let menuPage='main', cloudChoice=null, cloudOpen=false;
     const defaults={color:'#ffffff',x:50,y:100,size:'normal',opacity:50,conversion:'original'};
     const clampPercent=v=>Math.max(0,Math.min(100,v));
@@ -430,7 +465,7 @@
         sub.style.top=(top-panelTop)+'px';
         sub.dataset.side=onRight?'right':'left';
     }
-    function setOpen(value){const changed=open!==value;open=value;clearTimeout(closeTimer);if(!value)menuPage='main';if(host){host.shadowRoot.querySelector('.panel').hidden=!value;host.shadowRoot.querySelector('.trigger').setAttribute('aria-expanded',String(value));if(changed&&value)render();}if(value)fitPanel();if(value&&session&&!session.meta&&!session.metaPromise&&validHostSafe(session.url))void metadata(session).catch(()=>{});}
+    function setOpen(value){const changed=open!==value;open=value;clearTimeout(closeTimer);if(!value)menuPage='main';if(host){host.shadowRoot.querySelector('.panel').hidden=!value;host.shadowRoot.querySelector('.trigger').setAttribute('aria-expanded',String(value));if(changed&&value)render();}if(value)fitPanel();if(value&&session&&!session.meta&&!session.metaPromise&&!session.metaError&&validHostSafe(session.url))void metadata(session).catch(()=>{});}
     function validHostSafe(url){try{return validHost(url);}catch{return false;}}
     function closeDialog(){cloudOpen=false;cloudChoice=null;if(session){session.browseJob?.abort();session.browsing=false;}const d=host?.shadowRoot.querySelector('dialog');if(d?.open)d.close();}
     function openCloud(s){cloudChoice=null;cloudOpen=true;s.browsing=true;setOpen(false);render();const d=host.shadowRoot.querySelector('dialog');if(!d.open)d.showModal();void browse(s,null);}
@@ -454,8 +489,8 @@
         row('外挂编码',select(['auto','utf-8','gb18030','utf-16le','utf-16be','big5'].map(x=>[x,x==='auto'?'自动检测':x]),s.encoding,v=>{s.encoding=v;const f=s.local.get(s.selection)||s.cloud.get(s.selection);if(f)void external(s,f.name,f.bytes,s.selection).catch(e=>status(s,e.message));}));}
     function render(){if(!host||!session)return;const s=session,sh=host.shadowRoot,p=sh.querySelector('.content'),sub=sh.querySelector('.sub'),scroll=sub.scrollTop;p.replaceChildren();sub.replaceChildren();p.classList.toggle('settings-page',menuPage==='settings');sub.hidden=!['embedded','external','conversion'].includes(menuPage);const current=s.selection?.startsWith('embedded:')?s.meta?.tracks.find(t=>'embedded:'+t.id===s.selection):null;const ext=s.local.get(s.selection)||s.cloud.get(s.selection);
         if(menuPage==='settings'){renderSettings(s,p);}else{const parent=(label,kind,value)=>{const b=button('',()=>{if(menuPage!==kind){menuPage=kind;render();}});b.classList.add('parent');b.dataset.open=String(menuPage===kind);b.dataset.kind=kind;b.dataset.value=value||'';b.append(node('span','',label),node('small','',value?value+' ›':'›'));b.onmouseenter=()=>{if(menuPage!==kind){menuPage=kind;render();}};p.append(b);};parent('内嵌字幕','embedded',current?title(current):'');parent('外挂字幕','external',ext?.name||'');parent('繁简转换','conversion',({original:'原始字幕',simplified:'简体',traditional:'繁体'})[prefs.conversion]);p.append(node('div','sep'),button('字幕设置 ›',()=>{menuPage='settings';render();}),button('关闭字幕',()=>{stopSelection(s);status(s,'字幕已关闭');},!s.selection));p.append(node('div','status',s.status));}
-        if(menuPage==='embedded'){if(s.meta){for(const t of s.meta.tracks){const b=button(title(t)+(t.codec!=='tx3g'?`（${t.codec} 暂不支持）`:''),()=>void embedded(s,t.id),s.selection===`embedded:${t.id}`);b.title=title(t);b.dataset.trackId=t.id;sub.append(b);}if(!s.meta.tracks.length)sub.append(node('div','head','无内嵌字幕'));}else sub.append(button('检测 / 重试内嵌字幕',()=>void metadata(s).catch(()=>{})));}
-        if(menuPage==='external'){sub.append(button('从本地导入…',()=>sh.querySelector('.file').click()),button('从网盘导入…',()=>openCloud(s)));if(s.local.size||s.cloud.size)sub.append(node('div','sep'));for(const [key,f] of [...s.local,...s.cloud])sub.append(button(f.name,()=>void external(s,f.name,f.bytes,key).catch(e=>status(s,e.message)),s.selection===key));}
+        if(menuPage==='embedded'){if(s.meta){if(s.failedWindows?.size)sub.append(button('重试加载字幕',()=>retryWindow(s)),node('div','sep'));for(const t of s.meta.tracks){const b=button(title(t)+(t.codec!=='tx3g'?`（${t.codec} 暂不支持）`:''),()=>void embedded(s,t.id),s.selection===`embedded:${t.id}`);b.title=title(t);b.dataset.trackId=t.id;sub.append(b);}if(!s.meta.tracks.length)sub.append(node('div','head','无内嵌字幕'));}else sub.append(button('检测 / 重试内嵌字幕',()=>void metadata(s).catch(()=>{})));}
+        if(menuPage==='external'){if(s.cloudRetry)sub.append(button('重试网盘字幕',()=>void loadCloud(s,s.cloudRetry)),node('div','sep'));sub.append(button('从本地导入…',()=>sh.querySelector('.file').click()),button('从网盘导入…',()=>openCloud(s)));if(s.local.size||s.cloud.size)sub.append(node('div','sep'));for(const [key,f] of [...s.local,...s.cloud])sub.append(button(f.name,()=>void external(s,f.name,f.bytes,key).catch(e=>status(s,e.message)),s.selection===key));}
         if(menuPage==='conversion'){for(const [mode,label] of [['original','原始字幕'],['simplified','转换为简体'],['traditional','转换为繁体']])sub.append(button(label,()=>{prefs.conversion=mode;updateConversion(s);applyStyle(s);render();},prefs.conversion===mode));}
         sub.scrollTop=scroll;sh.querySelector('.trigger').textContent='字幕';applyStyle(s,false);renderCloud(s);showProgress(s);fitPanel();}
     function findAnchor(player,fs){const visible=e=>e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0;const bar=player.querySelector('.vjs-control-bar');const roots=[bar,player];let parent=player.parentElement;for(let i=0;parent&&i<4;i++,parent=parent.parentElement)roots.push(parent);if(fs)roots.push(fs);
@@ -473,6 +508,6 @@
         // Do not create a floating fallback: controls must follow the player's own visibility.
         showProgress(s);
     }
-    function tick(){const v=chooseVideo();if(!v){if(session)init(null);return;}if(!session||session.video!==v||session.url!==src(v)||session.fid!==currentFid()){const old=session;const same=old&&old.fid&&old.fid===currentFid();const choice=same?old.selection:null;const offset=same?old.offset:0;const externalFile=same&&(old.local.get(choice)||old.cloud.get(choice));init(v);session.offset=offset;if(same&&choice?.startsWith('embedded:'))void embedded(session,Number(choice.split(':')[1]));else if(externalFile){const s=session;(choice.startsWith('local:')?s.local:s.cloud).set(choice,externalFile);void external(s,externalFile.name,externalFile.bytes,choice).catch(e=>status(s,e.message));}}if(session){place(session);fitPanel();const layout=[v.clientWidth,v.clientHeight,v.videoWidth,v.videoHeight].join(':');if(session.layout!==layout){session.layout=layout;applyStyle(session,false);}if(Date.now()>(session.retryAt||0))void loadWindow(session);}}
+    function tick(){const v=chooseVideo();if(!v){if(session)init(null);return;}if(!session||session.video!==v||session.url!==src(v)||session.fid!==currentFid()){const old=session;const same=old&&old.fid&&old.fid===currentFid();const choice=same?old.selection:null;const offset=same?old.offset:0;const externalFile=same&&(old.local.get(choice)||old.cloud.get(choice));init(v);session.offset=offset;if(same&&choice?.startsWith('embedded:'))void embedded(session,Number(choice.split(':')[1]));else if(externalFile){const s=session;(choice.startsWith('local:')?s.local:s.cloud).set(choice,externalFile);void external(s,externalFile.name,externalFile.bytes,choice).catch(e=>status(s,e.message));}}if(session){place(session);fitPanel();const layout=[v.clientWidth,v.clientHeight,v.videoWidth,v.videoHeight].join(':');if(session.layout!==layout){session.layout=layout;applyStyle(session,false);}void loadWindow(session);}}
     document.addEventListener('fullscreenchange',tick);document.addEventListener('pointerdown',e=>{if(open&&host&&!e.composedPath().includes(host))setOpen(false);},true);window.addEventListener('hashchange',tick);window.addEventListener('resize',fitPanel);GM_registerMenuCommand('字幕菜单 / 检测内嵌字幕',()=>{tick();setOpen(true);});GM_registerMenuCommand('关闭脚本字幕',()=>{if(session){stopSelection(session);status(session,'字幕已关闭');}});setInterval(tick,500);tick();
 })();
