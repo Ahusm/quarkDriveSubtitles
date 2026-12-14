@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         夸克网盘网页字幕增强
 // @namespace    local.quark.drive.subtitles
-// @version      0.1.2
+// @version      0.1.3
 // @description  原播放器内嵌 tx3g 字幕、外挂字幕、网盘字幕选择
 // @match        https://pan.quark.cn/*
 // @grant        GM_xmlhttpRequest
@@ -80,12 +80,15 @@
             assert(size >= 8, `不支持的顶层 Box ${type}`);
             if (type === 'moov') {
                 assert(size <= MAX_META, 'moov 超出 32 MiB 测试限制');
-                const a = new Uint8Array(size);onProgress(0,size);
-                for(let p=0;p<size;p+=MiB) {
-                    const n=Math.min(size,p+MiB);
-                    a.set(await readRange(url,pos+p,pos+n-1,valid),p);onProgress(p+n,size);
-                    
-                }
+                // Independent chunks of the same validated source; keep metadata progress monotonic.
+                const a = new Uint8Array(size), chunks=[];
+                const prefix=Math.min(head.length,size);a.set(head.subarray(0,prefix));
+                let received=prefix;onProgress(received,size);
+                for(let p=prefix;p<size;p+=MiB)chunks.push({p,n:Math.min(size-p,MiB)});
+                await pool(chunks,4,async({p,n})=>{
+                    a.set(await readRange(url,pos+p,pos+p+n-1,valid),p);
+                    received+=n;onProgress(received,size);
+                });
                 return {v:new DataView(a.buffer), size};
             }
             pos += size;
@@ -178,14 +181,18 @@
         }
         return {list,ed};
     }
+    // Merge only bounded gaps. At most 128 KiB of unrelated data per window,
+    // 32 KiB per merged request; large video gaps remain separate requests.
     function ranges(list) {
-        const unique=[...new Map(list.map(s=>[s.offset,s])).values()].sort((a,b)=>a.offset-b.offset);
-        const groups=[];
+        const unique=[...new Map(list.map(s=>[`${s.offset}:${s.size}`,s])).values()].sort((a,b)=>a.offset-b.offset);
+        const groups=[];let extra=0;
         for(const s of unique) {
             const end=s.offset+s.size-1,g=groups.at(-1);
             assert(s.size<=65536,'字幕样本过大');
-            if(g&&s.offset<=g.end+1+2048&&Math.max(g.end,end)-g.start+1<=65536) {g.end=Math.max(g.end,end);g.samples.push(s);}
-            else groups.push({start:s.offset,end,samples:[s]});
+            const gap=g?Math.max(0,s.offset-g.end-1):0;
+            if(g&&gap<=16384&&extra+gap<=131072&&g.extra+gap<=32768&&Math.max(g.end,end)-g.start+1<=65536) {
+                g.end=Math.max(g.end,end);g.samples.push(s);g.extra+=gap;extra+=gap;
+            }else groups.push({start:s.offset,end,samples:[s],extra:0});
         }
         return groups;
     }
@@ -240,11 +247,30 @@
         return {v,movieScale,tracks};
     }
     function indexTrack(meta,t){assert(t.codec==='tx3g'&&t.scale>0,'暂不支持该内嵌编码');return select(meta.v,t,samples(meta.v,t),meta.movieScale,0,Infinity).list.sort((a,b)=>a.start-b.start);}
-    async function pool(items,limit,fn){let next=0;const out=[];await Promise.all(Array.from({length:Math.min(items.length,limit)},async()=>{while(next<items.length){const i=next++;out[i]=await fn(items[i]);}}));return out;}
-    async function extract(source,index,begin,end,cache,onProgress=()=>{}){
-        const list=index.filter(s=>s.end>begin&&s.start<end),missing=list.filter(s=>!cache.has(`${s.offset}:${s.size}`));
-        const groups=ranges(missing);let done=0;onProgress(0,groups.length);await pool(groups,4,async g=>{const a=await readRange(source,g.start,g.end);for(const s of g.samples){cache.set(`${s.offset}:${s.size}`,decode(a.subarray(s.offset-g.start,s.offset-g.start+s.size)));}onProgress(++done,groups.length);});
-        return list.map(s=>({start:s.start,end:s.end,text:cache.get(`${s.offset}:${s.size}`)})).filter(s=>s.text?.trim());
+    // Do not start additional requests after a failed batch; wait for the outstanding
+    // requests to settle before the caller can retry the same window.
+    async function pool(items,limit,fn){let next=0,error;const out=[];
+        await Promise.all(Array.from({length:Math.min(items.length,limit)},async()=>{while(!error&&next<items.length){const i=next++;try{out[i]=await fn(items[i]);}catch(e){error??=e;}}}));if(error)throw error;return out;}
+    const sampleKey=s=>`${s.offset}:${s.size}`;
+    function priority(s,at){return s.start<=at&&s.end>at?0:s.start>at?1+s.start-at:1e9+at-s.end;}
+    async function extract(source,index,begin,end,cache,onProgress=()=>{},options={}){
+        const {at=begin,onBatch=()=>{}}=options;
+        const list=index.filter(s=>s.end>begin&&s.start<end),missing=list.filter(s=>!cache.has(sampleKey(s)));
+        const result=items=>items.map(s=>({start:s.start,end:s.end,text:cache.get(sampleKey(s))})).filter(s=>s.text?.trim());
+        // The cached entries are available immediately. Keep edit-list duplicates
+        // (same byte offset, different presentation time) in the rendered cues.
+        onBatch(result(list.filter(s=>cache.has(sampleKey(s)))));
+        const byKey=new Map();for(const s of missing){const k=sampleKey(s);if(!byKey.has(k))byKey.set(k,[]);byKey.get(k).push(s);}
+        const groups=ranges(missing);for(const g of groups){g.priority=Infinity;for(const s of g.samples)for(const x of byKey.get(sampleKey(s)))g.priority=Math.min(g.priority,priority(x,at));}
+        groups.sort((a,b)=>a.priority-b.priority||a.start-b.start);
+        let done=0;onProgress(0,groups.length);
+        await pool(groups,4,async g=>{
+            const a=await readRange(source,g.start,g.end),decoded=[];
+            for(const s of g.samples)decoded.push([sampleKey(s),decode(a.subarray(s.offset-g.start,s.offset-g.start+s.size))]);
+            for(const [k,text] of decoded)cache.set(k,text);
+            onBatch(result(decoded.flatMap(([k])=>byKey.get(k))));onProgress(++done,groups.length);
+        });
+        return result(list);
     }
     function decodeFile(a,encoding='auto'){
         if(encoding!=='auto')return new TextDecoder(encoding,{fatal:true}).decode(a);
@@ -339,7 +365,7 @@
         const missing=desired.filter(x=>!s.ready.has(x));if(!missing.length)return;if(s.task){if(force&&!desired.every(x=>s.loading?.includes(x))){s.queued=true;s.windowAbort?.abort();}return;}
         const ac=new AbortController();s.windowAbort=ac;s.loading=missing;const relay=()=>ac.abort();job.signal.addEventListener('abort',relay,{once:true});s.task=ac;
         const id=s.embeddedId;let cache=s.raw.get(id);if(!cache){cache=new Map();s.raw.set(id,cache);}
-        let token=null;try{for(const n of missing){if(ac.signal.aborted)throw cancelled();const cues=await extract({url:s.url,signal:ac.signal},idx,n*WINDOW,(n+1)*WINDOW,cache,(done,total)=>{if(!active(s)||s.job!==job||ac.signal.aborted||!total)return;if(!token)token=progressStart(s,'selection','正在加载字幕','embedded');progressUpdate(s,'selection',token,`正在加载字幕（${missing.indexOf(n)+1}/${missing.length} 段） · ${done}/${total} 请求`,done,total);});if(!active(s)||s.job!==job||ac.signal.aborted)return;append(s,cues);s.ready.add(n);}status(s,`${title(s.meta.tracks.find(x=>x.id===id))} · 已加载 ${s.cueKeys.size} 条`);}
+        let token=null;try{for(const n of missing){if(ac.signal.aborted)throw cancelled();await extract({url:s.url,signal:ac.signal},idx,n*WINDOW,(n+1)*WINDOW,cache,(done,total)=>{if(!active(s)||s.job!==job||ac.signal.aborted||!total)return;if(!token)token=progressStart(s,'selection','正在加载字幕','embedded');progressUpdate(s,'selection',token,`正在加载字幕（${missing.indexOf(n)+1}/${missing.length} 段） · ${done}/${total} 请求`,done,total);},{at:Math.max(n*WINDOW,s.video.currentTime-s.offset),onBatch:batch=>{if(active(s)&&s.job===job&&!ac.signal.aborted)append(s,batch);}});if(!active(s)||s.job!==job||ac.signal.aborted)return;s.ready.add(n);}status(s,`${title(s.meta.tracks.find(x=>x.id===id))} · 已加载 ${s.cueKeys.size} 条`);}
         catch(e){if(active(s)&&s.job===job&&!ac.signal.aborted){s.retryAt=Date.now()+10000;status(s,`字幕加载失败：${e.message}（稍后重试）`);}}
         finally{if(token)progressEnd(s,'selection',token);job.signal.removeEventListener('abort',relay);if(s.task===ac){s.task=null;s.loading=null;if(s.queued&&active(s)&&s.job===job){s.queued=null;void loadWindow(s,true);}}}
     }
