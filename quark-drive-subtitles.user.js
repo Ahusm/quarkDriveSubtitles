@@ -154,7 +154,7 @@
     // Module: core/identity.mjs
     // Pure file identity and supported external subtitle types.
     const validFid = id => typeof id === 'string' && /^[a-f0-9]{32}$/i.test(id);
-    const supported = name => /\.(srt|vtt|ass|ssa)$/i.test(name);
+    const supported = name => /\.(srt|vtt|ass|ssa|ttml|dfxp)$/i.test(name);
 
     const embeddedCodecSupported = codec => codec === 'tx3g' || codec === 'wvtt';
     // Module: core/scheduling.mjs
@@ -1083,6 +1083,60 @@
         check();assert(count>0,'该轨道没有可导出的文本字幕');
         return {text:parts.join(''),count,bytes,raw};
     }
+    // Module: parsers/ttml.mjs
+// Plain-text TTML/DFXP subset, media clock and parallel containers only.
+// Reject timed spans, image captions, sequential containers and unsupported
+// time bases rather than flattening them into incorrectly timed captions.
+const TTML_NS='http://www.w3.org/ns/ttml', TTML_OLD_NS='http://www.w3.org/2006/10/ttaf1', TTML_PARAM=TTML_NS+'#parameter', XML_NS='http://www.w3.org/XML/1998/namespace';
+function ttmlTime(value,clock={frame:30,sub:1,tick:1,nominal:30}){
+    const s=value.trim();let result,m;
+    if((m=/^(\d{2,}):([0-5]\d):([0-5]\d)(\.\d+)?$/.exec(s)))result=+m[1]*3600+ +m[2]*60+ +m[3]+ +(m[4]||0);
+    else if((m=/^(\d{2,}):([0-5]\d):([0-5]\d):(\d{2,})(?:\.(\d+))?$/.exec(s))){assert(+m[4]<clock.nominal&&+(m[5]||0)<clock.sub,'TTML 帧时间超出范围');result=+m[1]*3600+ +m[2]*60+ +m[3]+(+m[4]+ +(m[5]||0)/clock.sub)/clock.frame;}
+    else if((m=/^(\d+(?:\.\d+)?)(h|m|s|ms|f|t)$/.exec(s)))result=+m[1]*({h:3600,m:60,s:1,ms:.001,f:1/clock.frame,t:1/clock.tick}[m[2]]);
+    else throw Error('不支持的 TTML 时间表达式：'+s.slice(0,40));
+    assert(Number.isFinite(result)&&result>=0&&result<=1e8,'TTML 时间超出范围');return result;
+}
+function parseTtml(text){
+    assert(typeof DOMParser==='function','当前环境不支持 XML 字幕解析');
+    assert(!/<!\s*(?:DOCTYPE|ENTITY)\b/i.test(text),'TTML 不允许 DTD 或实体声明');
+    const doc=new DOMParser().parseFromString(text,'application/xml'),root=doc.documentElement;
+    assert(root?.localName==='tt'&&[TTML_NS,TTML_OLD_NS].includes(root.namespaceURI)&&!doc.getElementsByTagNameNS('*','parsererror').length,'TTML XML 格式无效');
+    const ns=root.namespaceURI,param=n=>root.getAttributeNS(TTML_PARAM,n)||root.getAttributeNS(TTML_OLD_NS+'#parameter',n);
+    assert(!param('timeBase')||param('timeBase')==='media','仅支持 TTML media 时间基准');
+    assert(!param('dropMode')||param('dropMode')==='nonDrop','不支持 TTML drop-frame 时间基准');
+    const positive=(v,d)=>{if(v==null||v==='')return d;assert(/^\d+$/.test(v)&&+v>0&&+v<=1e6,'TTML 时间基准无效');return +v;};
+    const nominal=positive(param('frameRate'),30),sub=positive(param('subFrameRate'),1),mult=param('frameRateMultiplier');
+    let frame=nominal;
+    if(mult){const m=/^(\d+)\s+(\d+)$/.exec(mult.trim());assert(m,'TTML 帧率比例无效');frame*=positive(m[1],1)/positive(m[2],1);}
+    const tick=positive(param('tickRate'),param('frameRate')?frame*sub:1),clock={frame,nominal,sub,tick};
+    const out=[];let visited=0;
+    const check=(depth)=>assert(++visited<=200000&&depth<=64,'TTML 文档结构超限');
+    const interval=(el,start,end)=>{assert(!el.hasAttribute('timeContainer')||el.getAttribute('timeContainer')==='par','不支持 TTML 顺序时间容器');const attr=(n,d)=>el.hasAttribute(n)?ttmlTime(el.getAttribute(n),clock):d;const at=start+attr('begin',0);return [at,Math.min(end,start+attr('end',Infinity),at+attr('dur',Infinity))];};
+    const xmlSpace=(el,inherit)=>el.getAttributeNS(XML_NS,'space')==='preserve'?true:el.getAttributeNS(XML_NS,'space')==='default'?false:inherit;
+    const paragraph=(el,preserve,depth)=>{
+        const parts=[];let space=false,hasText=false;
+        const push=value=>{if(value){parts.push(value);hasText=!value.endsWith('\n');}};
+        const walk=(node,p,level)=>{check(level);
+            if(node.nodeType===3||node.nodeType===4){const value=node.nodeValue||'';if(p){if(space&&hasText&&!/^\s/.test(value))push(' ');space=false;push(value);return;}
+                for(const m of value.matchAll(/\s+|\S+/g)){if(/^\s/.test(m[0]))space=hasText;else{if(space)push(' ');space=false;push(m[0]);}}return;}
+            if(node.nodeType!==1)return;
+            assert(node.namespaceURI===ns&&['span','br'].includes(node.localName),'不支持 TTML 非文本段落内容');
+            assert(!['begin','end','dur','timeContainer'].some(a=>node.hasAttribute(a)),'不支持 TTML 段落内独立计时');
+            if(node.localName==='br'){parts.push('\n');space=false;hasText=false;return;}
+            for(const child of node.childNodes)walk(child,xmlSpace(node,p),level+1);
+        };
+        for(const child of el.childNodes)walk(child,preserve,depth+1);
+        return parts.join('').trim();
+    };
+    const visit=(el,parentStart,parentEnd,preserve,depth)=>{check(depth);assert(el.namespaceURI===ns&&['body','div','p'].includes(el.localName),'不支持 TTML 文本容器');
+        const [start,end]=interval(el,parentStart,parentEnd),p=xmlSpace(el,preserve);
+        if(end<=start)return;
+        if(el.localName==='p'){assert(Number.isFinite(end),'TTML 段落缺少有限结束时间');const body=paragraph(el,p,depth);if(body){assert(out.length<50000,'字幕数量超限');out.push({start,end,text:body});}return;}
+        for(const child of el.children)visit(child,start,end,p,depth+1);
+    };
+    const bodies=Array.from(root.children).filter(e=>e.namespaceURI===ns&&e.localName==='body');assert(bodies.length===1,'TTML 缺少唯一 body');
+    const [start,end]=interval(root,0,Infinity);visit(bodies[0],start,end,xmlSpace(root,false),0);assert(out.length,'未识别到有效 TTML 文本字幕');return out.sort((a,b)=>a.start-b.start);
+}
     // Module: parsers/external.mjs
     // ---- 05. External subtitle formats ----
     function decodeFile(a, encoding = 'auto') {
@@ -1111,6 +1165,7 @@
         return out.replace(/\\[Nn]/g,'\n').replace(/\\h/g,' ');
     }
     function parseExternal(text, name) {
+        if(/\.(ttml|dfxp)$/i.test(name))return parseTtml(text);
         text = text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
         const out = [];let validDrawing=false;
         if (/\.(ass|ssa)$/i.test(name)) {
@@ -1557,7 +1612,7 @@ function assFontReport(text,localNames){
     // Module: test-api.mjs
     // Node test harness imports the exact shipped implementation, not a copy.
     if (typeof module === 'object' && module.exports) {
-        module.exports = { assScaleFor, assFontTable, validateAssFontFiles, assFontNames, assDeclaredFonts, assFontReport, coverageKeys, coverageLabel, trackCoverage, preloadWindows, createRangeScheduler, diskFence, diskScopes, diskDeleteScope, diskCoverage, registerTimeline, timelineWindow, scaleAssDocument, normalizeAssScale, convertAssDocument, exportRanges, collectSrt, collectTrackSamples, srtTime, srtBlock, exportFilename, normalizeStyle, readStyle, captionShadow, captionCss, measureFont, directorySubtitles, listSubtitleFolder, autoMatches, automaticAllowed, readChoices, saveChoice, matchPreference, trackIdentity, validChoice, diskOpen, diskGet, diskPut, diskDrop, diskStats, diskClear, assetKey, windowKey, windowEntries, mergeWindow, convertChinese, cueText, trackDescription, request, readRange, readMoov, parseMetadata, compactMoov, packMoov, unpackMoov, storeMoov, indexTrack, extract, decode, decodeFile, parseExternal, pool, ranges, matching, listFolder, cloudFile };
+        module.exports = { ttmlTime, parseTtml, assScaleFor, assFontTable, validateAssFontFiles, assFontNames, assDeclaredFonts, assFontReport, coverageKeys, coverageLabel, trackCoverage, preloadWindows, createRangeScheduler, diskFence, diskScopes, diskDeleteScope, diskCoverage, registerTimeline, timelineWindow, scaleAssDocument, normalizeAssScale, convertAssDocument, exportRanges, collectSrt, collectTrackSamples, srtTime, srtBlock, exportFilename, normalizeStyle, readStyle, captionShadow, captionCss, measureFont, directorySubtitles, listSubtitleFolder, autoMatches, automaticAllowed, readChoices, saveChoice, matchPreference, trackIdentity, validChoice, diskOpen, diskGet, diskPut, diskDrop, diskStats, diskClear, assetKey, windowKey, windowEntries, mergeWindow, convertChinese, cueText, trackDescription, request, readRange, readMoov, parseMetadata, compactMoov, packMoov, unpackMoov, storeMoov, indexTrack, extract, decode, decodeFile, parseExternal, pool, ranges, matching, listFolder, cloudFile };
         return;
     }
     // Module: browser/bootstrap.mjs
@@ -2486,7 +2541,7 @@ function assFontReport(text,localNames){
                 if (!valid())
                     return;
                 if (!supported(f.name)) {
-                    status(s, '仅支持 SRT/VTT/ASS/SSA');
+                    status(s, '仅支持 SRT/VTT/ASS/SSA/TTML/DFXP');
                     continue;
                 }
                 try {
@@ -3192,7 +3247,7 @@ function assFontReport(text,localNames){
     .parent[data-loading=true] small{max-width:84px}
     }
 
-    </style><button type="button" class="trigger" aria-expanded="false">字幕</button><div class="panel" hidden inert><div class="pane content"></div><div class="pane sub" hidden inert></div></div><input type="file" class="file" accept=".srt,.vtt,.ass,.ssa" multiple hidden><dialog class="dialog" aria-label="选择网盘字幕"><div class="dialog-header"><strong>选择网盘字幕</strong><button class="close-dialog" aria-label="关闭">×</button></div><div class="nav"></div><div class="files"></div><div class="dialog-status" role="status"></div><div class="dialog-footer"><div class="selected-file">未选择文件</div><button class="cancel-dialog">取消</button><button class="primary confirm-dialog" disabled>导入字幕</button></div></dialog>`;
+    </style><button type="button" class="trigger" aria-expanded="false">字幕</button><div class="panel" hidden inert><div class="pane content"></div><div class="pane sub" hidden inert></div></div><input type="file" class="file" accept=".srt,.vtt,.ass,.ssa,.ttml,.dfxp" multiple hidden><dialog class="dialog" aria-label="选择网盘字幕"><div class="dialog-header"><strong>选择网盘字幕</strong><button class="close-dialog" aria-label="关闭">×</button></div><div class="nav"></div><div class="files"></div><div class="dialog-status" role="status"></div><div class="dialog-footer"><div class="selected-file">未选择文件</div><button class="cancel-dialog">取消</button><button class="primary confirm-dialog" disabled>导入字幕</button></div></dialog>`;
         for (const type of ['click', 'dblclick', 'pointerdown', 'pointerup', 'mousedown', 'mouseup', 'keydown', 'keyup'])
             el.addEventListener(type, e => e.stopPropagation());
         sh.querySelector('.trigger').onclick = () => setOpen(true);

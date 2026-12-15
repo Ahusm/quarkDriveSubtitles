@@ -1,3 +1,4 @@
+import { parseTtml } from './ttml.mjs';
 import { assert } from '../core/transport.mjs';
 import { assDrawingMode } from '../core/conversion.mjs';
 
@@ -28,6 +29,7 @@ import { assDrawingMode } from '../core/conversion.mjs';
         return out.replace(/\\[Nn]/g,'\n').replace(/\\h/g,' ');
     }
     function parseExternal(text, name) {
+        if(/\.(ttml|dfxp)$/i.test(name))return parseTtml(text);
         text = text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
         const out = [];let validDrawing=false;
         if (/\.(ass|ssa)$/i.test(name)) {

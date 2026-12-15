@@ -57,7 +57,7 @@ import { viewState } from '../ui/style.mjs';
                 if (!valid())
                     return;
                 if (!supported(f.name)) {
-                    status(s, '仅支持 SRT/VTT/ASS/SSA');
+                    status(s, '仅支持 SRT/VTT/ASS/SSA/TTML/DFXP');
                     continue;
                 }
                 try {
