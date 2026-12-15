@@ -89,6 +89,7 @@ import { extract } from '../services/extraction.mjs';
     async function embedded(s, id, manual = true) { if (!active(s))
         return; if (manual) {
         s.localImport?.abort();
+        s.cloudLoad?.abort();
         cancelAuto(s);
     } let intent = ++s.intent; try {
         const m = await metadata(s);

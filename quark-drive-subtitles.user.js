@@ -1609,10 +1609,28 @@ function assFontReport(text,localNames){
     const declared=typeof text==='string'?assDeclaredFonts(text):text,known=new Set(['noto sans cjk sc',...localNames]);
     return {unknown:declared.names.filter(name=>!known.has(name)),matched:declared.names.filter(name=>known.has(name)),truncated:declared.truncated};
 }
+    // Module: core/external-cache.mjs
+// A session owns imported source bytes, not a second persistent subtitle store.
+// Local files are not evicted automatically (they may not be recoverable).
+// Cloud files are recoverable and can be evicted in oldest-used order.
+const EXTERNAL_BYTES_LIMIT=32*1024*1024,EXTERNAL_COUNT_LIMIT=32;
+function externalCacheStats(local,cloud){let bytes=0;for(const map of [local,cloud])for(const f of map.values())bytes+=f.bytes.byteLength;return {count:local.size+cloud.size,bytes};}
+function planExternalCache(local,cloud,key,bytes,pinned,limits={bytes:EXTERNAL_BYTES_LIMIT,count:EXTERNAL_COUNT_LIMIT}){
+    const old=local.get(key)||cloud.get(key),stats=externalCacheStats(local,cloud),evict=[];
+    let count=stats.count+(old?0:1),size=stats.bytes-(old?.bytes.byteLength||0)+bytes;
+    for(const [id,f] of cloud){
+        if(count<=limits.count&&size<=limits.bytes)break;
+        if(id===key||pinned.has(id))continue;
+        evict.push(id);count--;size-=f.bytes.byteLength;
+    }
+    if(count>limits.count||size>limits.bytes)throw Error('外挂字幕缓存已达上限，请在存储与自动化中清理未使用外挂字幕');
+    return evict;
+}
+function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [local,cloud])for(const id of map.keys())if(!pinned.has(id)){map.delete(id);count++;}return count;}
     // Module: test-api.mjs
     // Node test harness imports the exact shipped implementation, not a copy.
     if (typeof module === 'object' && module.exports) {
-        module.exports = { ttmlTime, parseTtml, assScaleFor, assFontTable, validateAssFontFiles, assFontNames, assDeclaredFonts, assFontReport, coverageKeys, coverageLabel, trackCoverage, preloadWindows, createRangeScheduler, diskFence, diskScopes, diskDeleteScope, diskCoverage, registerTimeline, timelineWindow, scaleAssDocument, normalizeAssScale, convertAssDocument, exportRanges, collectSrt, collectTrackSamples, srtTime, srtBlock, exportFilename, normalizeStyle, readStyle, captionShadow, captionCss, measureFont, directorySubtitles, listSubtitleFolder, autoMatches, automaticAllowed, readChoices, saveChoice, matchPreference, trackIdentity, validChoice, diskOpen, diskGet, diskPut, diskDrop, diskStats, diskClear, assetKey, windowKey, windowEntries, mergeWindow, convertChinese, cueText, trackDescription, request, readRange, readMoov, parseMetadata, compactMoov, packMoov, unpackMoov, storeMoov, indexTrack, extract, decode, decodeFile, parseExternal, pool, ranges, matching, listFolder, cloudFile };
+        module.exports = { externalCacheStats, planExternalCache, clearUnusedExternal, ttmlTime, parseTtml, assScaleFor, assFontTable, validateAssFontFiles, assFontNames, assDeclaredFonts, assFontReport, coverageKeys, coverageLabel, trackCoverage, preloadWindows, createRangeScheduler, diskFence, diskScopes, diskDeleteScope, diskCoverage, registerTimeline, timelineWindow, scaleAssDocument, normalizeAssScale, convertAssDocument, exportRanges, collectSrt, collectTrackSamples, srtTime, srtBlock, exportFilename, normalizeStyle, readStyle, captionShadow, captionCss, measureFont, directorySubtitles, listSubtitleFolder, autoMatches, automaticAllowed, readChoices, saveChoice, matchPreference, trackIdentity, validChoice, diskOpen, diskGet, diskPut, diskDrop, diskStats, diskClear, assetKey, windowKey, windowEntries, mergeWindow, convertChinese, cueText, trackDescription, request, readRange, readMoov, parseMetadata, compactMoov, packMoov, unpackMoov, storeMoov, indexTrack, extract, decode, decodeFile, parseExternal, pool, ranges, matching, listFolder, cloudFile };
         return;
     }
     // Module: browser/bootstrap.mjs
@@ -1698,7 +1716,7 @@ function assFontReport(text,localNames){
         catch { } // The existing metadata error/status and manual retry UI remain available.
     }
     function cancelAuto(s) { if (!s)
-        return; s.autoCancelled = true; s.autoJob?.abort(); if (s.autoDownload && s.job === s.autoDownload)
+        return; s.autoCancelled = true; s.autoJob?.abort(); if (s.autoDownload && s.cloudLoad === s.autoDownload)
         s.autoDownload.abort(); }
     async function ensureDirectorySubtitles(s, retry = false) {
         if (!active(s) || !validFid(s.fid)) return [];
@@ -2144,13 +2162,14 @@ function assFontReport(text,localNames){
     function stopSelection(s) {
         disposeAss(s,false);s.assText=null;s.assFontDeclaration=null;s.assFailure=null;s.assConversionMode=null;s.assFontScale=null;
         s.intent++;
+        s.cloudLoad?.abort();s.cloudLoad=null;
         s.job?.abort();
         s.windowAbort?.abort();
         s.job = null;
         s.task = null;
         s.windowAbort = null;
         s.loading = null;s.loadingWindow=null;s.loadingOrigin=null;s.loadingPrime=false;
-        s.progress.delete('selection');
+        s.progress.delete('selection');s.progress.delete('cloudLoad');
         s.selection = null;
         s.failedWindows.clear();
         s.cloudRetry = null;
@@ -2314,6 +2333,7 @@ function assFontReport(text,localNames){
     async function embedded(s, id, manual = true) { if (!active(s))
         return; if (manual) {
         s.localImport?.abort();
+        s.cloudLoad?.abort();
         cancelAuto(s);
     } let intent = ++s.intent; try {
         const m = await metadata(s);
@@ -2495,13 +2515,26 @@ function assFontReport(text,localNames){
     function prefetchEmbedded(s,id){return runTrackJob(s,id,'cache');}
     // Module: browser/external.mjs
     // ---- 13. External subtitles and cloud browsing ----
-    async function external(s, name, bytes, key, job = null, manual = true) { if (!active(s) || (job && job !== s.job))
-        return; assert(bytes.length <= MAX_SUB, '字幕文件超过 8 MiB'); const text=decodeFile(bytes,s.encoding);const cues = parseExternal(text, name); if (job) {
-        if (job !== s.job)
-            return;
-        clearTrack(s);
-    } activate(s, key, name, 'und'); s.externalCues = cues; append(s, cues); if(/\.(ass|ssa)$/i.test(name)){s.assText=text;reconcileAss(s);} if (manual)
-        remember(s, key.startsWith('cloud:') ? { kind: 'cloud', fid: key.slice(6), name } : { kind: 'local' }); status(s, `${name} · ${cues.length} 条`); }
+    function pinnedExternal(s){const root=rootSession(s);return new Set([root.selection,root.secondary.selection]);}
+    function importedExternalStats(s){return externalCacheStats(s.local,s.cloud);}
+    function clearUnusedImported(s){return clearUnusedExternal(s.local,s.cloud,pinnedExternal(s));}
+    async function external(s, name, bytes, key, job = null, manual = true) {
+        if(!active(s)||(job&&job!==s.cloudLoad))return;
+        assert(bytes.length<=MAX_SUB,'字幕文件超过 8 MiB');
+        assert(otherSlot(s)?.selection!==key,'主副字幕不能选择同一轨道');
+        // Parse and plan retention before replacing any currently visible track.
+        const text=decodeFile(bytes,s.encoding),cues=parseExternal(text,name);
+        const evict=planExternalCache(s.local,s.cloud,key,bytes.byteLength,pinnedExternal(s));
+        activate(s,key,name,'und');
+        for(const id of evict)s.cloud.delete(id);
+        const map=key.startsWith('cloud:')?s.cloud:s.local;
+        if(map===s.cloud)map.delete(key); // cloud LRU, local order stays stable
+        map.set(key,{name,bytes});
+        s.externalCues=cues;append(s,cues);
+        if(/\.(ass|ssa)$/i.test(name)){s.assText=text;reconcileAss(s);}
+        if(manual)remember(s,key.startsWith('cloud:')?{kind:'cloud',fid:key.slice(6),name}:{kind:'local'});
+        status(s,`${name} · ${cues.length} 条`);
+    }
     async function readLocalFile(file, signal, onProgress) {
         return new Promise((resolve, reject) => {
             if (signal.aborted) {
@@ -2531,6 +2564,7 @@ function assFontReport(text,localNames){
         if (!active(s))
             return;
         cancelAuto(s);
+        s.cloudLoad?.abort();
         s.localImport?.abort();
         const ac = new AbortController();
         s.localImport = ac;
@@ -2560,7 +2594,6 @@ function assFontReport(text,localNames){
                     if (!valid())
                         return;
                     const key = 'local:' + Date.now() + ':' + ++s.localCount;
-                    s.local.set(key, { name: f.name, bytes });
                     await external(s, f.name, bytes, key);
                     intent = s.intent;
                 }
@@ -2644,32 +2677,33 @@ function assFontReport(text,localNames){
         return; let job, token, intent, epoch = choiceState.choiceEpoch; try {
         const key = 'cloud:' + f.fid;
         if (otherSlot(s)?.selection === key) { status(s, "主副字幕不能选择同一轨道"); return; }
-        stopSelection(s);
-        intent = s.intent;
+        s.cloudLoad?.abort();
+        intent = ++s.intent;
         job = new AbortController();
-        s.job = job;
+        s.cloudLoad = job;
+        s.cloudRetry=null;
         if (auto)
             s.autoDownload = job;
         status(s, '正在下载字幕…');
         let bytes = s.cloud.get(key)?.bytes;
         if (!bytes) {
-            token = progressStart(s, 'selection', '正在下载网盘字幕…');
-            bytes = await cloudFile(f.fid, job.signal, (done, total) => progressUpdate(s, 'selection', token, total ? '正在下载网盘字幕' : `正在下载网盘字幕 · ${(done / 1024).toFixed(1)} KiB`, done, total), (id, event) => progressRetry(s, 'selection', token, id, event));
+            token = progressStart(s, 'cloudLoad', '正在下载网盘字幕…');
+            bytes = await cloudFile(f.fid, job.signal, (done, total) => progressUpdate(s, 'cloudLoad', token, total ? '正在下载网盘字幕' : `正在下载网盘字幕 · ${(done / 1024).toFixed(1)} KiB`, done, total), (id, event) => progressRetry(s, 'cloudLoad', token, id, event));
         }
-        if (!active(s) || s.job !== job || s.intent !== intent || job.signal.aborted || (!manual && epoch !== choiceState.choiceEpoch) || (auto && (!viewState.prefs.autoMatch || s.autoCancelled)))
+        if (!active(s) || s.cloudLoad !== job || s.intent !== intent || job.signal.aborted || (!manual && epoch !== choiceState.choiceEpoch) || (auto && (!viewState.prefs.autoMatch || s.autoCancelled)))
             return;
-        s.cloud.set(key, { name: f.file_name, bytes });
         await external(s, f.file_name, bytes, key, job, manual);
     }
     catch (e) {
-        if (active(s) && s.job === job && s.intent === intent && (manual || epoch === choiceState.choiceEpoch) && !job?.signal.aborted) {
+        if (active(s) && s.cloudLoad === job && s.intent === intent && (manual || epoch === choiceState.choiceEpoch) && !job?.signal.aborted) {
             s.cloudRetry = f;
             status(s, `网盘字幕失败：${e.message}（可手动重试）`);
         }
     }
     finally {
         if (token)
-            progressEnd(s, 'selection', token);
+            progressEnd(s, 'cloudLoad', token);
+        if(s.cloudLoad===job)s.cloudLoad=null;
         if (auto && s.autoDownload === job)
             s.autoDownload = null;
     } }
@@ -3423,6 +3457,7 @@ function assFontReport(text,localNames){
         const autoMode = toggleControl('自动匹配外挂字幕', viewState.prefs.autoMatch, '打开视频时查找同目录字幕，仅唯一匹配时自动加载', next => { viewState.prefs.autoMatch = next; if (!next)
             cancelAuto(rootSession(s)); applyStyle(s); });
         row('自动匹配外挂字幕', autoMode);
+        const imported=importedExternalStats(s),clearImported=button(`清理未使用外挂字幕 · ${imported.count} 个 / ${formatCacheSize(imported.bytes)}`,()=>{if(confirm('清理当前会话未使用的本地及网盘字幕？本地文件需要重新导入，正在使用的主副字幕保留。')){clearUnusedImported(s);render();}});clearImported.disabled=!imported.count;p.append(clearImported);
         appendCacheRow(p,{
             label:'字幕缓存',read:diskStats,clear:diskClear,
             prompt:'清空本地内嵌字幕缓存？当前已显示字幕不受影响。',
@@ -3850,11 +3885,11 @@ function assFontReport(text,localNames){
         const track = choice?.startsWith('embedded:') && old.meta?.tracks.find(t => `embedded:${t.id}` === choice);
         const sub=old.secondary, subTrack=sub.selection?.startsWith('embedded:')&&old.meta?.tracks.find(t=>`embedded:${t.id}`===sub.selection);
         return { same, deferredSource: old.awaitingSource || !validHostSafe(old.url), choice, track: track ? trackIdentity(track) : null,
-            dual:old.dualEnabled,editSlot:old.editSlot,secondary:{choice:sub.selection,track:subTrack?trackIdentity(subTrack):null,file:old.local.get(sub.selection)||old.cloud.get(sub.selection),offset:sub.offset,encoding:sub.encoding,pending:!!sub.job&&!sub.selection},
+            dual:old.dualEnabled,editSlot:old.editSlot,secondary:{choice:sub.selection,track:subTrack?trackIdentity(subTrack):null,file:old.local.get(sub.selection)||old.cloud.get(sub.selection),offset:sub.offset,encoding:sub.encoding,pending:!!(sub.job||sub.cloudLoad)&&!sub.selection},
             file: old.local.get(choice) || old.cloud.get(choice), offset: old.offset, encoding: old.encoding,
             local: old.local, cloud: old.cloud, localCount: old.localCount, candidates: old.autoCandidates || [],
             directoryCandidates: old.directoryCandidates, fileInfo: old.fileInfo,
-            restartAuto: old.awaitingSource || old.autoDeferred || (old.autoStarted && !old.autoFinished && !old.autoCancelled && (old.intent === 0 || old.autoDownload && old.job === old.autoDownload)),
+            restartAuto: old.awaitingSource || old.autoDeferred || (old.autoStarted && !old.autoFinished && !old.autoCancelled && (old.intent === 0 || old.autoDownload && old.cloudLoad === old.autoDownload)),
             blockAuto: old.autoCancelled && !choice };
     }
     function reconcilePlayback(v) {

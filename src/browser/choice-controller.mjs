@@ -62,7 +62,7 @@ import { restoreSecondary } from './session.mjs';
         catch { } // The existing metadata error/status and manual retry UI remain available.
     }
     function cancelAuto(s) { if (!s)
-        return; s.autoCancelled = true; s.autoJob?.abort(); if (s.autoDownload && s.job === s.autoDownload)
+        return; s.autoCancelled = true; s.autoJob?.abort(); if (s.autoDownload && s.cloudLoad === s.autoDownload)
         s.autoDownload.abort(); }
     async function ensureDirectorySubtitles(s, retry = false) {
         if (!active(s) || !validFid(s.fid)) return [];

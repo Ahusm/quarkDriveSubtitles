@@ -1,7 +1,8 @@
-import { active, otherSlot, status } from './session-utils.mjs';
+import { externalCacheStats, planExternalCache, clearUnusedExternal } from '../core/external-cache.mjs';
+import { active, otherSlot, rootSession, status } from './session-utils.mjs';
 import { MAX_SUB, assert, cancelled } from '../core/transport.mjs';
 import { decodeFile, parseExternal } from '../parsers/external.mjs';
-import { activate, append, clearTrack, stopSelection } from '../renderers/native.mjs';
+import { activate, append } from '../renderers/native.mjs';
 import { reconcileAss } from '../renderers/ass.mjs';
 import { cancelAuto, choiceState, remember } from './choice-controller.mjs';
 import { api, cloudFile, listFolder, matching } from '../services/quark.mjs';
@@ -11,13 +12,26 @@ import { render } from '../ui/menu.mjs';
 import { viewState } from '../ui/style.mjs';
 
     // ---- 13. External subtitles and cloud browsing ----
-    async function external(s, name, bytes, key, job = null, manual = true) { if (!active(s) || (job && job !== s.job))
-        return; assert(bytes.length <= MAX_SUB, '字幕文件超过 8 MiB'); const text=decodeFile(bytes,s.encoding);const cues = parseExternal(text, name); if (job) {
-        if (job !== s.job)
-            return;
-        clearTrack(s);
-    } activate(s, key, name, 'und'); s.externalCues = cues; append(s, cues); if(/\.(ass|ssa)$/i.test(name)){s.assText=text;reconcileAss(s);} if (manual)
-        remember(s, key.startsWith('cloud:') ? { kind: 'cloud', fid: key.slice(6), name } : { kind: 'local' }); status(s, `${name} · ${cues.length} 条`); }
+    function pinnedExternal(s){const root=rootSession(s);return new Set([root.selection,root.secondary.selection]);}
+    function importedExternalStats(s){return externalCacheStats(s.local,s.cloud);}
+    function clearUnusedImported(s){return clearUnusedExternal(s.local,s.cloud,pinnedExternal(s));}
+    async function external(s, name, bytes, key, job = null, manual = true) {
+        if(!active(s)||(job&&job!==s.cloudLoad))return;
+        assert(bytes.length<=MAX_SUB,'字幕文件超过 8 MiB');
+        assert(otherSlot(s)?.selection!==key,'主副字幕不能选择同一轨道');
+        // Parse and plan retention before replacing any currently visible track.
+        const text=decodeFile(bytes,s.encoding),cues=parseExternal(text,name);
+        const evict=planExternalCache(s.local,s.cloud,key,bytes.byteLength,pinnedExternal(s));
+        activate(s,key,name,'und');
+        for(const id of evict)s.cloud.delete(id);
+        const map=key.startsWith('cloud:')?s.cloud:s.local;
+        if(map===s.cloud)map.delete(key); // cloud LRU, local order stays stable
+        map.set(key,{name,bytes});
+        s.externalCues=cues;append(s,cues);
+        if(/\.(ass|ssa)$/i.test(name)){s.assText=text;reconcileAss(s);}
+        if(manual)remember(s,key.startsWith('cloud:')?{kind:'cloud',fid:key.slice(6),name}:{kind:'local'});
+        status(s,`${name} · ${cues.length} 条`);
+    }
     async function readLocalFile(file, signal, onProgress) {
         return new Promise((resolve, reject) => {
             if (signal.aborted) {
@@ -47,6 +61,7 @@ import { viewState } from '../ui/style.mjs';
         if (!active(s))
             return;
         cancelAuto(s);
+        s.cloudLoad?.abort();
         s.localImport?.abort();
         const ac = new AbortController();
         s.localImport = ac;
@@ -76,7 +91,6 @@ import { viewState } from '../ui/style.mjs';
                     if (!valid())
                         return;
                     const key = 'local:' + Date.now() + ':' + ++s.localCount;
-                    s.local.set(key, { name: f.name, bytes });
                     await external(s, f.name, bytes, key);
                     intent = s.intent;
                 }
@@ -160,34 +174,35 @@ import { viewState } from '../ui/style.mjs';
         return; let job, token, intent, epoch = choiceState.choiceEpoch; try {
         const key = 'cloud:' + f.fid;
         if (otherSlot(s)?.selection === key) { status(s, "主副字幕不能选择同一轨道"); return; }
-        stopSelection(s);
-        intent = s.intent;
+        s.cloudLoad?.abort();
+        intent = ++s.intent;
         job = new AbortController();
-        s.job = job;
+        s.cloudLoad = job;
+        s.cloudRetry=null;
         if (auto)
             s.autoDownload = job;
         status(s, '正在下载字幕…');
         let bytes = s.cloud.get(key)?.bytes;
         if (!bytes) {
-            token = progressStart(s, 'selection', '正在下载网盘字幕…');
-            bytes = await cloudFile(f.fid, job.signal, (done, total) => progressUpdate(s, 'selection', token, total ? '正在下载网盘字幕' : `正在下载网盘字幕 · ${(done / 1024).toFixed(1)} KiB`, done, total), (id, event) => progressRetry(s, 'selection', token, id, event));
+            token = progressStart(s, 'cloudLoad', '正在下载网盘字幕…');
+            bytes = await cloudFile(f.fid, job.signal, (done, total) => progressUpdate(s, 'cloudLoad', token, total ? '正在下载网盘字幕' : `正在下载网盘字幕 · ${(done / 1024).toFixed(1)} KiB`, done, total), (id, event) => progressRetry(s, 'cloudLoad', token, id, event));
         }
-        if (!active(s) || s.job !== job || s.intent !== intent || job.signal.aborted || (!manual && epoch !== choiceState.choiceEpoch) || (auto && (!viewState.prefs.autoMatch || s.autoCancelled)))
+        if (!active(s) || s.cloudLoad !== job || s.intent !== intent || job.signal.aborted || (!manual && epoch !== choiceState.choiceEpoch) || (auto && (!viewState.prefs.autoMatch || s.autoCancelled)))
             return;
-        s.cloud.set(key, { name: f.file_name, bytes });
         await external(s, f.file_name, bytes, key, job, manual);
     }
     catch (e) {
-        if (active(s) && s.job === job && s.intent === intent && (manual || epoch === choiceState.choiceEpoch) && !job?.signal.aborted) {
+        if (active(s) && s.cloudLoad === job && s.intent === intent && (manual || epoch === choiceState.choiceEpoch) && !job?.signal.aborted) {
             s.cloudRetry = f;
             status(s, `网盘字幕失败：${e.message}（可手动重试）`);
         }
     }
     finally {
         if (token)
-            progressEnd(s, 'selection', token);
+            progressEnd(s, 'cloudLoad', token);
+        if(s.cloudLoad===job)s.cloudLoad=null;
         if (auto && s.autoDownload === job)
             s.autoDownload = null;
     } }
 
-export { loadCloud, browse, localFiles, external };
+export { importedExternalStats, clearUnusedImported, loadCloud, browse, localFiles, external };

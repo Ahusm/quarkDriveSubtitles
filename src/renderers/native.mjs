@@ -12,13 +12,14 @@ import { loadWindow } from '../browser/embedded.mjs';
     function stopSelection(s) {
         disposeAss(s,false);s.assText=null;s.assFontDeclaration=null;s.assFailure=null;s.assConversionMode=null;s.assFontScale=null;
         s.intent++;
+        s.cloudLoad?.abort();s.cloudLoad=null;
         s.job?.abort();
         s.windowAbort?.abort();
         s.job = null;
         s.task = null;
         s.windowAbort = null;
         s.loading = null;s.loadingWindow=null;s.loadingOrigin=null;s.loadingPrime=false;
-        s.progress.delete('selection');
+        s.progress.delete('selection');s.progress.delete('cloudLoad');
         s.selection = null;
         s.failedWindows.clear();
         s.cloudRetry = null;

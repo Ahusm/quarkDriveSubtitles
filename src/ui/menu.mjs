@@ -4,7 +4,7 @@ import { HOST_ID, runtimeState } from '../browser/runtime.mjs';
 import { closeDialog, fitPanel, hideSub, isSettingsPage, navigateSettings, openCloud, scheduleHoverClose, setOpen } from './geometry.mjs';
 import { applyStyle, button, node, viewState } from './style.mjs';
 import { active, otherSlot, rootSession, selectedSlot, status, title } from '../browser/session-utils.mjs';
-import { browse, external, loadCloud, localFiles } from '../browser/external.mjs';
+import { browse, external, loadCloud, localFiles, importedExternalStats, clearUnusedImported } from '../browser/external.mjs';
 import { assScaleFor, FONT_OPTIONS, clampPercent, defaults } from '../core/style.mjs';
 import { refreshCues, updateConversion } from '../renderers/native.mjs';
 import { normalizeAssScale } from '../core/conversion.mjs';
@@ -298,6 +298,7 @@ import { showProgress } from './progress.mjs';
         const autoMode = toggleControl('自动匹配外挂字幕', viewState.prefs.autoMatch, '打开视频时查找同目录字幕，仅唯一匹配时自动加载', next => { viewState.prefs.autoMatch = next; if (!next)
             cancelAuto(rootSession(s)); applyStyle(s); });
         row('自动匹配外挂字幕', autoMode);
+        const imported=importedExternalStats(s),clearImported=button(`清理未使用外挂字幕 · ${imported.count} 个 / ${formatCacheSize(imported.bytes)}`,()=>{if(confirm('清理当前会话未使用的本地及网盘字幕？本地文件需要重新导入，正在使用的主副字幕保留。')){clearUnusedImported(s);render();}});clearImported.disabled=!imported.count;p.append(clearImported);
         appendCacheRow(p,{
             label:'字幕缓存',read:diskStats,clear:diskClear,
             prompt:'清空本地内嵌字幕缓存？当前已显示字幕不受影响。',

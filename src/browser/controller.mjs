@@ -192,11 +192,11 @@ import { instanceAttr, instanceRoot } from './bootstrap.mjs';
         const track = choice?.startsWith('embedded:') && old.meta?.tracks.find(t => `embedded:${t.id}` === choice);
         const sub=old.secondary, subTrack=sub.selection?.startsWith('embedded:')&&old.meta?.tracks.find(t=>`embedded:${t.id}`===sub.selection);
         return { same, deferredSource: old.awaitingSource || !validHostSafe(old.url), choice, track: track ? trackIdentity(track) : null,
-            dual:old.dualEnabled,editSlot:old.editSlot,secondary:{choice:sub.selection,track:subTrack?trackIdentity(subTrack):null,file:old.local.get(sub.selection)||old.cloud.get(sub.selection),offset:sub.offset,encoding:sub.encoding,pending:!!sub.job&&!sub.selection},
+            dual:old.dualEnabled,editSlot:old.editSlot,secondary:{choice:sub.selection,track:subTrack?trackIdentity(subTrack):null,file:old.local.get(sub.selection)||old.cloud.get(sub.selection),offset:sub.offset,encoding:sub.encoding,pending:!!(sub.job||sub.cloudLoad)&&!sub.selection},
             file: old.local.get(choice) || old.cloud.get(choice), offset: old.offset, encoding: old.encoding,
             local: old.local, cloud: old.cloud, localCount: old.localCount, candidates: old.autoCandidates || [],
             directoryCandidates: old.directoryCandidates, fileInfo: old.fileInfo,
-            restartAuto: old.awaitingSource || old.autoDeferred || (old.autoStarted && !old.autoFinished && !old.autoCancelled && (old.intent === 0 || old.autoDownload && old.job === old.autoDownload)),
+            restartAuto: old.awaitingSource || old.autoDeferred || (old.autoStarted && !old.autoFinished && !old.autoCancelled && (old.intent === 0 || old.autoDownload && old.cloudLoad === old.autoDownload)),
             blockAuto: old.autoCancelled && !choice };
     }
     function reconcilePlayback(v) {

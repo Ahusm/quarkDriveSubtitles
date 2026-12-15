@@ -17,6 +17,7 @@
   "storage/choices.mjs",
   "core/style.mjs",
   "core/ass-fonts.mjs",
+  "core/external-cache.mjs",
   "test-api.mjs",
   "browser/bootstrap.mjs",
   "browser/runtime.mjs",
