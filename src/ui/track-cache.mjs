@@ -34,7 +34,7 @@ import { viewState } from './style.mjs';
     // Only scan when a track menu is visible. Reuse the disk snapshot across
     // redraws; periodically recheck TTL/other tabs, or sooner after local writes.
     function updateTrackCache(root,force=false) {
-        if(!runtimeState.open||!active(root)||!root.meta||!['embedded','export'].includes(viewState.menuPage))return;
+        if(!runtimeState.open||!active(root)||!root.meta||!['embedded','export','cache'].includes(viewState.menuPage))return;
         const state=coverageView(root),now=Date.now();
         if(state.epoch!==diskEpoch||state.asset!==root.diskAsset){state.disk=null;state.diskAt=0;state.epoch=diskEpoch;state.asset=root.diskAsset;}
         if(force||now-state.at>=1000){
@@ -46,10 +46,10 @@ import { viewState } from './style.mjs';
         if(state.pending||now-state.diskAt<3000||(state.revision===diskRevision&&now-state.diskAt<30000))return;
         state.pending=true;state.diskAt=now;
         const revision=diskRevision,epoch=diskEpoch,asset=root.diskAsset;
-        void diskCoverage(asset,state.indexes,()=>active(root)&&runtimeState.open&&['embedded','export'].includes(viewState.menuPage)).then(result=>{
+        void diskCoverage(asset,state.indexes,()=>active(root)&&runtimeState.open&&['embedded','export','cache'].includes(viewState.menuPage)).then(result=>{
             if(!active(root)||epoch!==diskEpoch||asset!==root.diskAsset||revision!==diskRevision){state.diskAt=0;return;}
             state.disk=result;state.revision=revision;
-            if(runtimeState.open&&['embedded','export'].includes(viewState.menuPage))paintTrackCoverage(root,state);
+            if(runtimeState.open&&['embedded','export','cache'].includes(viewState.menuPage))paintTrackCoverage(root,state);
         }).catch(()=>{state.disk=null;}).finally(()=>{state.pending=false;});
     }
 

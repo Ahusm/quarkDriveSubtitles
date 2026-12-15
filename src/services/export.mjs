@@ -55,9 +55,8 @@ import { decode } from '../parsers/mp4.mjs';
         }
         return converter(text);
     }
-    async function collectSrt(source, index, options={}) {
-        const {playbackCache,getWindow=async()=>null,putWindow=async()=>{},valid=()=>true,onProgress=()=>{},conversion='original'}=options;
-        assert(conversionModes.includes(conversion),'不支持的导出繁简转换模式');
+    async function collectTrackSamples(source, index, options={}) {
+        const {playbackCache,getWindow=async()=>null,putWindow=async()=>{},valid=()=>true,onProgress=()=>{}}=options;
         const check=()=>assert(!source.signal?.aborted&&valid(),'导出已取消或播放源已变化');
         const ordered=index.filter(x=>Number.isFinite(x.start)&&Number.isFinite(x.end)&&x.end>Math.max(0,x.start)).sort((a,b)=>a.start-b.start||a.end-b.end||a.offset-b.offset);
         const windows=new Map(),allKeys=new Set();let references=0;
@@ -74,7 +73,7 @@ import { decode } from '../parsers/mp4.mjs';
             }
         }
         assert(allKeys.size,'该轨道没有可导出的文本字幕');
-        const ids=[...windows.keys()].sort((a,b)=>a-b),raw=new Map(),encoder=new TextEncoder();
+        const ids=[...windows.keys()].sort((a,b)=>a-b),raw=new Map();
         const progress=()=>onProgress(raw.size,allKeys.size);
         progress();
         for(let i=0;i<ids.length;i+=8) {
@@ -104,6 +103,15 @@ import { decode } from '../parsers/mp4.mjs';
             }));
             check();
         }
+        check();progress();
+        return {ordered,raw};
+    }
+    async function collectSrt(source,index,options={}) {
+        const {conversion='original',valid=()=>true}=options;
+        assert(conversionModes.includes(conversion),'不支持的导出繁简转换模式');
+        const check=()=>assert(!source.signal?.aborted&&valid(),'导出已取消或播放源已变化');
+        const {ordered,raw}=await collectTrackSamples(source,index,options);
+        const encoder=new TextEncoder();
         const parts=[];let count=0,bytes=0;
         for(const x of ordered) {
             check();const text=raw.get(sampleKey(x));
@@ -112,8 +120,8 @@ import { decode } from '../parsers/mp4.mjs';
             bytes+=encoder.encode(part).length;assert(bytes<=MAX_EXPORT,'导出字幕超过 32 MiB 限制');
             parts.push(part);count++;
         }
-        check();assert(count>0,'该轨道没有可导出的文本字幕');progress();
+        check();assert(count>0,'该轨道没有可导出的文本字幕');
         return {text:parts.join(''),count,bytes,raw};
     }
 
-export { exportRanges, collectSrt, srtTime, srtBlock, exportFilename };
+export { exportRanges, collectTrackSamples, collectSrt, srtTime, srtBlock, exportFilename };

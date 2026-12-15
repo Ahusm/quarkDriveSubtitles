@@ -70,7 +70,7 @@ import { browse } from '../browser/external.mjs';
     // Their height can change (including after a switch or a reset), putting
     // a stationary pointer outside the new rectangle. Native select/color
     // pickers can also move focus outside the card while editing.
-    function isSettingsPage() { return viewState.menuPage === 'settings' || viewState.menuPage === 'advanced' || ['export','tools','storage'].includes(viewState.menuPage); }
+    function isSettingsPage() { return viewState.menuPage === 'settings' || viewState.menuPage === 'advanced' || ['export','tools','storage','cache'].includes(viewState.menuPage); }
     function scheduleHoverClose() {
         clearTimeout(runtimeState.closeTimer);
         if (!runtimeState.open || viewState.cloudOpen || isSettingsPage()) return;

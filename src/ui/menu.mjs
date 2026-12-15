@@ -12,7 +12,7 @@ import { assCacheClear, assCacheStats, assEligible, reconcileAss, showAssDiagnos
 import { DISK_LIMIT, diskClear, diskStats } from '../storage/subtitle-cache.mjs';
 import { MiB } from '../core/transport.mjs';
 import { setDual } from '../browser/session.mjs';
-import { embedded, exportEmbedded, exportEntryLabel, exportStatus, metadata, retryWindow } from '../browser/embedded.mjs';
+import { embedded, exportEmbedded, exportEntryLabel, cacheEntryLabel, exportStatus, metadata, prefetchEmbedded, retryWindow } from '../browser/embedded.mjs';
 import { validFid } from '../core/identity.mjs';
 import { showProgress } from './progress.mjs';
 
@@ -358,6 +358,7 @@ import { showProgress } from './progress.mjs';
     function renderTools(root,p) {
         const header=node('div','setting-head');header.append(button('‹ 字幕工具',()=>navigateSettings('main')));p.append(header);
         const exportEntry=button(exportEntryLabel(root.exportJob), () => { navigateSettings('export'); if(!root.meta&&!root.metaPromise)void metadata(root).catch(()=>{}); });exportEntry.dataset.exportEntry='true';p.append(exportEntry);
+        const cacheEntry=button(cacheEntryLabel(root.exportJob),()=>{navigateSettings('cache');if(!root.meta&&!root.metaPromise)void metadata(root).catch(()=>{});});cacheEntry.dataset.cacheEntry='true';p.append(cacheEntry);
     }
     function renderExport(root,p) {
         const head=node('div','setting-head'), back=button('‹ 导出字幕',()=>navigateSettings('tools'));
@@ -376,6 +377,17 @@ import { showProgress } from './progress.mjs';
             }
             if(!root.meta.tracks.length)list.append(node('div','head','无内嵌字幕'));
         } else list.append(button(root.metaPromise?'正在检测内嵌字幕…':'检测 / 重试内嵌字幕',()=>void metadata(root).catch(()=>{})));
+        exportStatus(root);
+    }
+    function renderCache(root,p) {
+        const head=node('div','setting-head'),back=button('‹ 预缓存字幕',()=>navigateSettings('tools'));
+        const cancel=button('取消缓存',()=>{if(root.exportJob?.kind==='cache')root.exportJob.ac.abort();exportStatus(root);});cancel.dataset.cacheCancel='true';head.append(back,cancel);p.append(head);
+        const state=node('div','export-status');state.dataset.cacheStatus='true';state.setAttribute('role','status');p.append(state);
+        const list=node('div','export-list');p.append(list);
+        if(root.meta){
+            for(const t of root.meta.tracks){const b=button(title(t)+(t.codec==='tx3g'?'':'（暂不支持）'),()=>void prefetchEmbedded(root,t.id));b.dataset.cacheAction=String(t.id);b.dataset.supported=String(t.codec==='tx3g');if(t.codec==='tx3g')trackCacheRow(b,t.id);list.append(b);}
+            if(!root.meta.tracks.length)list.append(node('div','head','无内嵌字幕'));
+        }else list.append(button(root.metaPromise?'正在检测内嵌字幕…':'检测 / 重试内嵌字幕',()=>void metadata(root).catch(()=>{})));
         exportStatus(root);
     }
     function renderEmbedded(s, sub) {
@@ -465,6 +477,8 @@ import { showProgress } from './progress.mjs';
             renderStorage(s,p);
         else if (viewState.menuPage === 'tools')
             renderTools(root,p);
+        else if (viewState.menuPage === 'cache')
+            renderCache(root,p);
         else if (viewState.menuPage === 'export')
             renderExport(root,p);
         else
