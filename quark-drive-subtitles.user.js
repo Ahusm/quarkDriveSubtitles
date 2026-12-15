@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         夸克网盘网页字幕增强
 // @namespace    local.quark.drive.subtitles
-// @version      0.2.2
-// @description  原播放器内嵌 tx3g 字幕、外挂字幕、网盘字幕选择及同目录匹配
+// @version      0.3.0
+// @description  原播放器内嵌 tx3g 字幕、外挂字幕、网盘字幕选择、同目录匹配及双字幕
 // @match        https://pan.quark.cn/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_registerMenuCommand
@@ -895,22 +895,25 @@
         return x.kind === 'embedded' && Number.isSafeInteger(t?.id) && t.id > 0 && typeof t.language === 'string' && /^[a-z0-9-]{1,35}$/i.test(t.language) && typeof t.name === 'string' && t.name.length <= 300 && t.codec === 'tx3g';
     }
     function readChoices(storage) {
-        const out = { enabled: true, videos: {} };
+        const out = { enabled: true, videos: {}, secondaryVideos: {} };
         try {
             const x = JSON.parse(storage.getItem(PREF_KEY) || '{}');
             if (typeof x.enabled === 'boolean')
                 out.enabled = x.enabled;
             for (const [fid, v] of Object.entries(x.videos || {}).filter(([id, v]) => validFid(id) && validChoice(v) && Number.isFinite(v.at)).sort((a, b) => b[1].at - a[1].at).slice(0, PREF_LIMIT))
                 out.videos[fid] = v;
+            for (const [fid, v] of Object.entries(x.secondaryVideos || {}).filter(([id, v]) => validFid(id) && validChoice(v) && Number.isFinite(v.at)).sort((a,b)=>b[1].at-a[1].at).slice(0,PREF_LIMIT)) out.secondaryVideos[fid]=v;
         }
         catch { }
         return out;
     }
-    function saveChoice(db, fid, choice, at = Date.now()) {
+    function saveChoice(db, fid, choice, at = Date.now(), secondary = false) {
         if (!db.enabled || !validFid(fid) || !validChoice(choice))
             return false;
-        db.videos[fid] = { ...choice, at };
-        db.videos = Object.fromEntries(Object.entries(db.videos).sort((a, b) => b[1].at - a[1].at).slice(0, PREF_LIMIT));
+        const field = secondary ? "secondaryVideos" : "videos";
+        db[field] ??= {};
+        db[field][fid] = { ...choice, at };
+        db[field] = Object.fromEntries(Object.entries(db[field]).sort((a, b) => b[1].at - a[1].at).slice(0, PREF_LIMIT));
         return true;
     }
     function matchPreference(tracks, choice, sameVideo = false) {
@@ -987,11 +990,11 @@
             persistChoices();
     }
     catch { }
-    function remember(s, choice) { if (active(s) && saveChoice(choices, s.fid, choice))
+    function remember(s, choice) { if (active(s) && saveChoice(choices, s.fid, choice, Date.now(), !!s.owner))
         persistChoices(); }
-    function closeByUser(s) { if (session !== s)
+    function closeByUser(s) { if (session !== rootSession(s))
         return; s.localImport?.abort(); cancelAuto(s); stopSelection(s); if (s.awaitingSource) {
-        if (saveChoice(choices, s.fid, { kind: 'off' }))
+        if (saveChoice(choices, s.fid, { kind: 'off' }, Date.now(), !!s.owner))
             persistChoices();
     }
     else
@@ -999,14 +1002,14 @@
     async function restoreChoice(s, choice = null, sameVideo = false) {
         if (!active(s) || !validFid(s.fid) || !validHostSafe(s.url) || (!sameVideo && !choices.enabled))
             return;
-        const stored = choices.videos[s.fid];
+        const stored = (s.owner ? choices.secondaryVideos : choices.videos)[s.fid];
         const selected = choice || (choices.enabled ? stored : null);
         if (!selected || selected.kind === 'off' || selected.kind === 'local')
             return;
         const exact = !!choice || !!stored, intent = s.intent, epoch = choiceEpoch;
         if (selected.kind === 'cloud') {
             if (exact && validChoice(selected) && active(s) && s.intent === intent && epoch === choiceEpoch)
-                void loadCloud(s, { fid: selected.fid, file_name: selected.name }, false);
+                await loadCloud(s, { fid: selected.fid, file_name: selected.name }, false);
             return;
         }
         if (selected.kind !== 'embedded')
@@ -1068,8 +1071,13 @@
         try {
             await ensureDirectorySubtitles(s);
             if (!valid()) return;
-            if (s.autoCandidates.length === 1)
-                await loadCloud(s, s.autoCandidates[0], false, true);
+            if (s.autoCandidates.length === 1) {
+                const f = s.autoCandidates[0], remembered = choices.enabled ? choices.secondaryVideos[s.fid] : null;
+                // A remembered or currently selected secondary cloud file takes precedence
+                // over the automatic primary selection; do not race to claim its track.
+                if (!(remembered?.kind === 'cloud' && remembered.fid === f.fid) && s.secondary?.selection !== 'cloud:' + f.fid)
+                    await loadCloud(s, f, false, true);
+            }
         }
         catch (e) {
             if (valid()) log('自动匹配外挂字幕失败', e.message);
@@ -1080,10 +1088,14 @@
                 s.autoJob = null;
         }
     }
-    function startChoice(s) { if (choices.enabled && choices.videos[s.fid])
-        void restoreChoice(s);
-    else
-        void autoFind(s); }
+    function startChoice(s) {
+        if (!active(s) || !validFid(s.fid) || !validHostSafe(s.url)) return;
+        // Start the primary first, but always restore the saved secondary independently.
+        if (choices.enabled && choices.videos[s.fid]) void restoreChoice(s);
+        else void autoFind(s);
+        if (choices.enabled && choices.secondaryVideos[s.fid])
+            void restoreSecondary(s, choices.secondaryVideos[s.fid]);
+    }
     const labels = new Intl.DisplayNames(['zh-CN'], { type: 'language', fallback: 'code' });
     function langName(l) { try {
         return l === 'und' ? '未知语言' : labels.of(l) || l;
@@ -1094,7 +1106,10 @@
     function title(t) { const language = langName(t.extendedLanguage || t.language); return t.name && t.name.toLowerCase() !== language.toLowerCase() ? `${language}（${t.name}）` : language; }
     const src = v => v?.currentSrc || v?.src || '';
     function chooseVideo() { const fs = document.fullscreenElement; return [...document.querySelectorAll('video')].filter(v => { const r = v.getBoundingClientRect(); return r.width > 80 && r.height > 60 && (!fs || fs === v || fs.contains(v)); }).sort((a, b) => { const score = v => v.clientWidth * v.clientHeight * (v.paused ? 1 : 2); return score(b) - score(a); })[0] || null; }
-    function active(s) { return !!s && session === s && !s.awaitingSource && !s.life.signal.aborted && s.video.isConnected && src(s.video) === s.url && currentFid() === s.fid; }
+    function rootSession(s) { return s?.owner || s; }
+    function otherSlot(s) { return s?.owner || s?.secondary; }
+    function selectedSlot(s = session) { return s?.dualEnabled && s.editSlot === "secondary" ? s.secondary : s; }
+    function active(s) { return !!s && session === rootSession(s) && (!s.owner || s.owner.dualEnabled) && !s.awaitingSource && !s.life.signal.aborted && s.video.isConnected && src(s.video) === s.url && currentFid() === s.fid; }
     function ensure(s) { assert(active(s), '播放源已变化'); }
     function status(s, msg) { if (active(s)) {
         s.status = msg;
@@ -1114,9 +1129,9 @@
     function progressEnd(s, key, token) { if (s.progress?.get(key) !== token)
         return; s.progress.delete(key); showProgress(s); }
     function showProgress(s) {
-        if (session !== s || !host)
-            return;
-        const tasks = [...s.progress?.values() || []];
+        if (session !== rootSession(s) || !host) return;
+        const root = rootSession(s); s = selectedSlot(root);
+        const tasks = [...(s.owner ? root.progress.values() : [])].filter(t => t === root.progress.get("metadata")).concat([...s.progress.values()]);
         for (const kind of ['embedded', 'external']) {
             const item = host.shadowRoot.querySelector(`.parent[data-kind="${kind}"]`);
             if (!item)
@@ -1160,36 +1175,41 @@
         clearTrack(s);
         showProgress(s);
     }
-    function clearTrack(s) { if (s.track) {
+    function clearTrack(s) { const root=rootSession(s); if (s.track) {
+        if (s.cueLayoutListener) s.track.removeEventListener('cuechange', s.cueLayoutListener);
+        s.cueLayoutListener = null;
         s.track.mode = 'hidden';
         for (const cue of Array.from(s.track.cues || []))
             s.track.removeCue(cue);
         s.track.mode = 'disabled';
         s.track = null;
         s.cueOriginal?.clear();
-    } for (const [t, mode] of s.previous) {
-        if (t.mode === 'disabled')
-            t.mode = mode;
-    } s.previous.clear(); s.video.removeAttribute('data-qds-styled'); }
+    } if (!root.track && !root.secondary?.track) { for (const [t, mode] of root.previous) {
+        if (t.mode === 'disabled') t.mode = mode;
+    } root.previous.clear(); s.video.removeAttribute('data-qds-styled'); } else if (prefs.secondarySync) applyStyle(root,false); }
     function activate(s, key, label, language) {
+        assert(otherSlot(s)?.selection !== key, "主副字幕不能选择同一轨道");
+        const root = rootSession(s);
         stopSelection(s);
         s.job = new AbortController();
         s.selection = key;
         s.ready = new Set();
         for (const t of Array.from(s.video.textTracks || [])) {
-            if (t.mode === 'showing') {
-                s.previous.set(t, t.mode);
+            if (t.mode === 'showing' && ![...root.own.values()].includes(t)) {
+                root.previous.set(t, t.mode);
                 t.mode = 'disabled';
             }
         }
         // Reuse only matching label/language on the same video. Avoid mutating other extensions' tracks.
-        const k = JSON.stringify([key.startsWith('embedded:') ? key : 'external', language, label]);
+        const k = JSON.stringify([s.owner ? 'secondary' : 'primary', key.startsWith('embedded:') ? key : 'external', language, label]);
         let track = s.own.get(k);
         if (!track) {
-            track = s.video.addTextTrack('subtitles', label, language);
+            track = s.video.addTextTrack('subtitles', s.owner ? `副字幕 · ${label}` : label, language);
             s.own.set(k, track);
         }
         s.track = track;
+        s.cueLayoutListener = () => { if(active(s)) layoutLinked(s); };
+        track.addEventListener('cuechange', s.cueLayoutListener);
         s.cueOriginal = new Map();
         track.mode = 'hidden';
         for (const cue of Array.from(track.cues || []))
@@ -1210,14 +1230,14 @@
             continue;
         const body = cueText(c.text, prefs.conversion);
         const cue = new VTTCue(start, end, body);
-        positionCue(cue, s.video);
+        positionCue(cue, s.video, s);
         t.addCue(cue);
         s.cueOriginal.set(cue, c.text);
         s.cueKeys.add(key);
-    } }
+    } layoutLinked(s); }
     function updateConversion(s) { for (const [cue, raw] of s.cueOriginal || []) {
         cue.text = cueText(raw, prefs.conversion);
-        positionCue(cue, s.video);
+        positionCue(cue, s.video, s);
     } }
     function refreshCues(s) { if (!s.track)
         return; s.track.mode = 'hidden'; for (const c of Array.from(s.track.cues || []))
@@ -1233,6 +1253,7 @@
     } }
     // ---- 12. Embedded subtitle loading ----
     async function metadata(s) {
+        s = rootSession(s);
         ensure(s);
         if (s.meta)
             return s.meta;
@@ -1570,6 +1591,7 @@
     } if (auto && (!prefs.autoMatch || s.autoCancelled))
         return; let job, token, intent, epoch = choiceEpoch; try {
         const key = 'cloud:' + f.fid;
+        if (otherSlot(s)?.selection === key) { status(s, "主副字幕不能选择同一轨道"); return; }
         stopSelection(s);
         intent = s.intent;
         job = new AbortController();
@@ -1599,6 +1621,45 @@
         if (auto && s.autoDownload === job)
             s.autoDownload = null;
     } }
+    // Independent subtitle channel; media identity, metadata, raw samples and imported
+    // bytes are shared. Jobs, cue objects, timing and failure state are not shared.
+    class SecondarySlot {
+        constructor(owner) {
+            this.owner = owner;
+            this.progress = new Map(); this.ready = new Set(); this.failedWindows = new Map();
+            this.offset = 0; this.encoding = 'auto'; this.intent = 0; this.selection = null;
+            this.status = ''; this.autoCancelled = false;
+        }
+        get video(){return this.owner.video;} get url(){return this.owner.url;} get fid(){return this.owner.fid;}
+        get life(){return this.owner.life;} get awaitingSource(){return this.owner.awaitingSource;}
+        get meta(){return this.owner.meta;} get metaError(){return this.owner.metaError;}
+        get indexes(){return this.owner.indexes;} get raw(){return this.owner.raw;}
+        get own(){return this.owner.own;} get local(){return this.owner.local;} get cloud(){return this.owner.cloud;}
+        get localCount(){return this.owner.localCount;} set localCount(v){this.owner.localCount=v;}
+        get diskAsset(){return this.owner.diskAsset;} get diskEpoch(){return this.owner.diskEpoch;}
+        get mediaVersion(){return this.owner.mediaVersion;}
+        get directoryCandidates(){return this.owner.directoryCandidates;} get directoryPromise(){return this.owner.directoryPromise;}
+        get directoryError(){return this.owner.directoryError;} get autoCandidates(){return this.owner.autoCandidates;}
+        dispose(){this.localImport?.abort();cancelAuto(this);stopSelection(this);}
+    }
+    function setDual(s, enabled, persist = true) {
+        const root = rootSession(s);
+        if (!root || root.dualEnabled === enabled) return;
+        root.dualEnabled = enabled;
+        if (!enabled) {
+            root.secondary.dispose(); root.editSlot = 'primary';
+            if (persist && choices.enabled && validFid(root.fid)) { delete choices.secondaryVideos[root.fid]; persistChoices(); }
+        } else {
+            root.editSlot = 'secondary';
+            if (persist) remember(root.secondary, {kind:'off'});
+        }
+        menuPage = 'main'; applyStyle(root,false); render();
+    }
+    async function restoreSecondary(s, choice) {
+        if (!active(s) || !choice || !validChoice(choice)) return;
+        setDual(s, true, false); s.editSlot='primary'; render();
+        await restoreChoice(s.secondary, choice, true);
+    }
     class PlaybackSession {
         constructor(video, { fid = currentFid(), url = src(video), awaitingSource = false } = {}) {
             this.video = video;
@@ -1636,13 +1697,14 @@
             this.autoStarted = false;
             this.autoFinished = false;
             this.autoCancelled = false;
+            this.dualEnabled = false; this.editSlot = "primary"; this.secondary = new SecondarySlot(this);
         }
         matchesPlayback(video, fid, url) {
             return this.video === video && this.fid === fid && this.url === url;
         }
         bind() {
             for (const type of ['seeking', 'seeked', 'play', 'ratechange', 'timeupdate']) {
-                const fn = () => { void loadWindow(this, type === 'seeking'); };
+                const fn = () => { void loadWindow(this, type === 'seeking'); if(this.dualEnabled) void loadWindow(this.secondary, type === 'seeking'); };
                 this.video.addEventListener(type, fn);
                 this.events.push([type, fn]);
             }
@@ -1652,6 +1714,7 @@
             this.localImport?.abort();
             cancelAuto(this);
             this.browseJob?.abort();
+            this.secondary.dispose();
             stopSelection(this);
             this.video.removeAttribute('data-qds-styled');
             for (const [type, fn] of this.events)
@@ -1678,8 +1741,8 @@
         render();
     }
     // ---- 14. Menu state and subtitle styling ----
-    let menuPage = 'main', cloudChoice = null, cloudOpen = false;
-    const defaults = { color: '#ffffff', x: 50, y: 100, size: 'normal', opacity: 50, conversion: 'original', autoMatch: true };
+    let menuPage = 'main', cloudChoice = null, cloudOpen = false, cloudTarget = null, fileTarget = null;
+    const defaults = { color: '#ffffff', x: 50, y: 100, size: 'normal', opacity: 50, conversion: 'original', autoMatch: true, secondaryX: 50, secondaryY: 8, secondarySync: false, secondaryGap: 1 };
     const clampPercent = v => Math.max(0, Math.min(100, v));
     let prefs = { ...defaults };
     try {
@@ -1698,19 +1761,18 @@
             prefs.opacity = clampPercent(x.opacity);
         if (conversionModes.includes(x.conversion))
             prefs.conversion = x.conversion;
-        if (typeof x.autoMatch === 'boolean')
-            prefs.autoMatch = x.autoMatch;
+        if (typeof x.autoMatch === 'boolean') prefs.autoMatch = x.autoMatch;
+        for (const key of ['secondaryX','secondaryY']) if (Number.isFinite(x[key])) prefs[key]=clampPercent(x[key]);
+        if (typeof x.secondarySync === 'boolean') prefs.secondarySync = x.secondarySync;
+        if (Number.isFinite(x.secondaryGap)) prefs.secondaryGap = Math.max(0, Math.min(10, x.secondaryGap));
     }
     catch { }
     let measureContext;
-    function positionCue(c, v) {
-        c.align = 'center';
-        c.positionAlign = 'center';
-        c.size = 100;
+    function cueHorizontal(c, v, x) {
         // Use the available horizontal travel rather than placing a zero-width cue at an edge.
         // Native WebVTT still controls final wrapping and collision avoidance.
         let half = 5;
-        if (v && v.clientWidth && v.clientHeight && prefs.x !== 50) {
+        if (v && v.clientWidth && v.clientHeight && x !== 50) {
             const ratio = v.videoWidth && v.videoHeight ? v.videoWidth / v.videoHeight : v.clientWidth / v.clientHeight;
             const w = Math.min(v.clientWidth, v.clientHeight * ratio), h = Math.min(v.clientHeight, v.clientWidth / ratio);
             try {
@@ -1723,20 +1785,84 @@
             }
             catch { }
         }
-        c.position = half + (100 - 2 * half) * prefs.x / 100;
-        if (prefs.y === 100) {
+        return half + (100 - 2 * half) * x / 100;
+    }
+    function positionCue(c, v, slot) {
+        const linked = !!(prefs.secondarySync && rootSession(slot)?.dualEnabled && rootSession(slot)?.track && rootSession(slot)?.secondary?.track);
+        const x = slot?.owner && !linked ? prefs.secondaryX : prefs.x, y = slot?.owner && !linked ? prefs.secondaryY : prefs.y;
+        c.align = 'center'; c.positionAlign = 'center'; c.size = 100;
+        c.position = cueHorizontal(c,v,x);
+        if (y === 100) {
             c.snapToLines = true;
             c.line = 'auto';
             c.lineAlign = 'start';
         }
         else {
             c.snapToLines = false;
-            c.line = prefs.y;
-            c.lineAlign = prefs.y === 0 ? 'start' : 'center';
+            c.line = y;
+            c.lineAlign = y === 0 ? 'start' : 'center';
+        }
+    }
+    // In linked mode the two tracks share a vertical boundary: primary cues end
+    // above it and secondary cues start below it. Only the viewport clamp needs
+    // a conservative estimate of the block heights; the gap itself is explicit.
+    function cueBlockHeight(c, v) {
+        const ratio = v.videoWidth && v.videoHeight ? v.videoWidth / v.videoHeight : (v.clientWidth || 1) / (v.clientHeight || 1);
+        const w = Math.max(1, Math.min(v.clientWidth || 1, (v.clientHeight || 1) * ratio));
+        const h = Math.max(1, Math.min(v.clientHeight || 1, (v.clientWidth || 1) / ratio));
+        const factor = {small:.75,normal:1,large:1.3,huge:1.6}[prefs.size];
+        const font = Math.max(12, h * .05) * factor;
+        let rows = 0;
+        try {
+            measureContext ??= document.createElement('canvas').getContext('2d');
+            if (measureContext) measureContext.font = `${font}px sans-serif`;
+        } catch {}
+        // Account for WebVTT's centered cue box and multiline/wrapped text.
+        const available = Math.max(font, w * Math.min(.9, 2 * Math.min(c.position,100-c.position) / 100));
+        for (const line of c.text.split(/\r?\n/)) {
+            const width = measureContext ? measureContext.measureText(line).width : Array.from(line).length * font;
+            rows += Math.max(1, Math.ceil(width / available));
+        }
+        return Math.min(95, Math.max(1, rows * font * 1.35 / h * 100));
+    }
+    function currentCues(slot) {
+        if (!slot?.track) return [];
+        const active = Array.from(slot.track.activeCues || []);
+        // A video without loaded media has no activeCues yet; supports startup
+        // and synthetic-player tests without changing normal playback behavior.
+        if (active.length || slot.video.readyState > 0) return active;
+        const at = slot.video.currentTime;
+        return Array.from(slot.track.cues || []).filter(c => c.startTime <= at && at < c.endTime);
+    }
+    function layoutLinked(s) {
+        const root = rootSession(s);
+        if (!root?.dualEnabled || !prefs.secondarySync || !root.track || !root.secondary.track) return;
+        const main = currentCues(root), sub = currentCues(root.secondary);
+        const v = root.video, gap = prefs.secondaryGap;
+        const all = [...main,...sub];
+        if (all.length) {
+            const xs=all.map(c=>cueHorizontal(c,v,prefs.x));
+            const x=prefs.x<50 ? Math.max(...xs) : Math.min(...xs);
+            for(const c of all) if(c.position!==x)c.position=x;
+        }
+        const a = main.map(c=>cueBlockHeight(c,v)), b = sub.map(c=>cueBlockHeight(c,v));
+        const ah = a.reduce((x,y)=>x+y,0), bh = b.reduce((x,y)=>x+y,0);
+        const lo = Math.min(98, ah + 1), hi = Math.max(1, 99 - bh - gap);
+        // Primary's chosen y is the group anchor. At the bottom move the group
+        // upward to make space for the secondary, rather than overlapping it.
+        const preferred = prefs.y === 100 ? hi : prefs.y + (a[0] || 0)/2;
+        const boundary = lo <= hi ? Math.max(lo, Math.min(hi, preferred)) : Math.max(1, Math.min(98, hi));
+        let y = boundary;
+        for (let i=main.length-1;i>=0;i--) {
+            const c=main[i], line=Math.max(0, Math.min(100,y)); if(c.snapToLines)c.snapToLines=false; if(c.lineAlign!=='end')c.lineAlign='end'; if(c.line!==line)c.line=line; y-=a[i];
+        }
+        y = boundary + gap;
+        for (let i=0;i<sub.length;i++) {
+            const c=sub[i], line=Math.max(0, Math.min(100,y)); if(c.snapToLines)c.snapToLines=false; if(c.lineAlign!=='start')c.lineAlign='start'; if(c.line!==line)c.line=line; y+=b[i];
         }
     }
     function applyStyle(s, save = true) { if (!s)
-        return; if (save)
+        return; s=rootSession(s); if (save)
         try {
             localStorage.setItem('qds-subtitle-style', JSON.stringify(prefs));
         }
@@ -1744,11 +1870,10 @@
         style = document.createElement('style');
         style.id = 'qds-caption-style';
         document.head.append(style);
-    } if (s.track)
+    } if (s.track || s.secondary?.track)
         s.video.setAttribute('data-qds-styled', '');
     else
-        s.video.removeAttribute('data-qds-styled'); style.textContent = `video[data-qds-styled]::cue {color:${prefs.color};background-color:rgba(0,0,0,${1 - prefs.opacity / 100});font-size:${{ small: 75, normal: 100, large: 130, huge: 160 }[prefs.size]}%;}`; for (const c of Array.from(s.track?.cues || []))
-        positionCue(c, s.video); }
+        s.video.removeAttribute('data-qds-styled'); style.textContent = `video[data-qds-styled]::cue {color:${prefs.color};background-color:rgba(0,0,0,${1 - prefs.opacity / 100});font-size:${{ small: 75, normal: 100, large: 130, huge: 160 }[prefs.size]}%;}`; for (const slot of [s,s.secondary].filter(Boolean)) for (const c of Array.from(slot.track?.cues || [])) positionCue(c,s.video,slot); layoutLinked(s); }
     function button(text, fn, selected = false) { const b = document.createElement('button'); b.type = 'button'; b.className = 'item'; b.textContent = text; b.setAttribute('aria-checked', String(selected)); b.addEventListener('click', fn); return b; }
     function node(tag, cls, text) { const n = document.createElement(tag); if (cls)
         n.className = cls; if (text != null)
@@ -1848,12 +1973,12 @@
     catch {
         return false;
     } }
-    function closeDialog() { cloudOpen = false; cloudChoice = null; if (session) {
+    function closeDialog() { cloudOpen = false; cloudChoice = null; cloudTarget = null; if (session) {
         session.browseJob?.abort();
         session.browsing = false;
     } const d = host?.shadowRoot.querySelector('dialog'); if (d?.open)
         d.close(); }
-    function openCloud(s) { cancelAuto(s); cloudChoice = null; cloudOpen = true; s.browsing = true; setOpen(false); render(); const d = host.shadowRoot.querySelector('dialog'); if (!d.open)
+    function openCloud(s) { cancelAuto(s); cloudTarget = s; s = rootSession(s); cloudChoice = null; cloudOpen = true; s.browsing = true; setOpen(false); render(); const d = host.shadowRoot.querySelector('dialog'); if (!d.open)
         d.showModal(); void browse(s, null); }
     // ---- 16. Menu construction and view rendering ----
     function makeHost() {
@@ -1889,11 +2014,13 @@
     .parent{display:flex;align-items:center;justify-content:space-between;gap:10px}
     .parent[data-loading=true] small{color:#fff;font-variant-numeric:tabular-nums}
     .parent small{color:#aaa;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:104px}
+    .dual-row{display:flex;align-items:center;justify-content:space-between;padding:6px 10px;gap:8px}
+    .dual-seg{margin:3px 6px}.dual-seg button{flex:1;white-space:nowrap}.item:disabled{opacity:.45;cursor:default}
     .head{padding:5px 10px;color:#a6a6a6;font-size:12px;overflow-wrap:anywhere}
     .sep{border-top:1px solid #ffffff16;margin:5px 0}
     .settings{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:50px;padding:7px 10px}
     .settings select,.settings input[type=number]{background:#1e1e1e;color:#fff;border:1px solid #555;border-radius:6px;padding:6px;max-width:150px}
-    .settings input[type=range]{width:112px;accent-color:#fff}
+    .settings input[type=range]{width:112px;accent-color:#0d53ff}
     .position-value{min-width:40px;text-align:right;font-variant-numeric:tabular-nums;color:#aaa}
     .settings input[type=color]{width:34px;height:28px;background:none;border:0}
     .seg{display:flex;background:#222;border-radius:7px;padding:2px}
@@ -1953,7 +2080,7 @@
                 setOpen(false); }, 220); });
         sh.addEventListener('keydown', e => { if (e.key === 'Escape' && !cloudOpen)
             setOpen(false); });
-        sh.querySelector('.file').onchange = e => { const s = session; if (s)
+        sh.querySelector('.file').onchange = e => { const s = fileTarget; fileTarget=null; if (active(s))
             void localFiles(s, [...e.target.files]); e.target.value = ''; };
         sh.querySelector('.content').addEventListener('scroll', fitPanel, { passive: true });
         const d = sh.querySelector('dialog');
@@ -1961,7 +2088,7 @@
         d.addEventListener('close', () => { if (cloudOpen)
             closeDialog(); });
         sh.querySelector('.close-dialog').onclick = sh.querySelector('.cancel-dialog').onclick = closeDialog;
-        sh.querySelector('.confirm-dialog').onclick = () => { const f = cloudChoice, s = session; if (f && s) {
+        sh.querySelector('.confirm-dialog').onclick = () => { const f = cloudChoice, s = cloudTarget; if (f && active(s)) {
             closeDialog();
             void loadCloud(s, f);
         } };
@@ -1986,7 +2113,7 @@
             cloudChoice = f;
             renderCloud(s);
         } }, cloudChoice?.fid === f.fid); b.append(node('span', 'file-icon', dir ? '▰' : '▤'), node('span', 'file-title', f.file_name)); b.title = f.file_name; if (!dir)
-            b.ondblclick = () => { cloudChoice = f; closeDialog(); void loadCloud(s, f); }; files.append(b); };
+            b.ondblclick = () => { const target=cloudTarget; cloudChoice = f; closeDialog(); if(active(target)) void loadCloud(target, f); }; files.append(b); };
         if (s.browseLoading)
             files.append(node('div', 'head', '正在读取目录…'));
         else {
@@ -2020,10 +2147,7 @@
     function renderSettings(s, p) {
         const header = node('div', 'setting-head'), back = node('button', '', '‹ 字幕设置'), reset = node('button', '', '恢复默认设置 ↻');
         back.onclick = () => { menuPage = 'main'; render(); };
-        reset.onclick = () => { const changed = s.offset !== 0; prefs = { ...defaults }; s.offset = 0; applyStyle(s); if (changed)
-            refreshCues(s);
-        else
-            updateConversion(s); render(); };
+        reset.onclick = () => { const root=rootSession(s); prefs = { ...defaults }; for(const slot of [root,root.secondary]) { const changed=slot.offset!==0;slot.offset=0;if(changed)refreshCues(slot);else updateConversion(slot); } applyStyle(root); render(); };
         header.append(back, reset);
         p.append(header);
         const row = (label, control) => { const r = node('div', 'settings'); r.append(node('span', '', label), control); p.append(r); };
@@ -2039,8 +2163,21 @@
         color.oninput = () => { prefs.color = color.value; applyStyle(s); };
         row('字幕颜色', color);
         const positionSlider = (key, label) => { const control = node('div', 'shift position-control'), slider = node('input'), pct = node('span', 'position-value', prefs[key] + '%'); slider.type = 'range'; slider.min = 0; slider.max = 100; slider.step = 1; slider.value = prefs[key]; slider.setAttribute('aria-label', label); slider.oninput = () => { prefs[key] = clampPercent(+slider.value); pct.textContent = prefs[key] + '%'; applyStyle(s); }; control.append(slider, pct); row(label, control); };
-        positionSlider('x', '水平位置');
-        positionSlider('y', '垂直位置');
+        if (s.owner) {
+            row('同步主字幕设置', toggleControl('同步主字幕设置', prefs.secondarySync, '副字幕跟随主字幕位置，始终排列在主字幕下方；时间偏移仍独立', next => {
+                prefs.secondarySync = next; applyStyle(s); render();
+            }));
+        }
+        if (s.owner && prefs.secondarySync) {
+            const control = node('div','shift position-control'), slider = node('input'), pct = node('span','position-value',prefs.secondaryGap+'%');
+            slider.type='range'; slider.min=0; slider.max=10; slider.step=.5; slider.value=prefs.secondaryGap;
+            slider.setAttribute('aria-label','主副字幕垂直间距');
+            slider.oninput=()=>{prefs.secondaryGap=+slider.value;pct.textContent=prefs.secondaryGap+'%';applyStyle(s);};
+            control.append(slider,pct);row('垂直间距',control);
+        } else {
+            positionSlider(s.owner ? 'secondaryX' : 'x', s.owner ? '副字幕水平位置' : '水平位置');
+            positionSlider(s.owner ? 'secondaryY' : 'y', s.owner ? '副字幕垂直位置' : '垂直位置');
+        }
         const seg = node('div', 'seg');
         for (const [v, n] of [['small', '小'], ['normal', '标准'], ['large', '大'], ['huge', '极大']]) {
             const b = node('button', '', n);
@@ -2080,11 +2217,11 @@
         forget.setAttribute('aria-label', '清除字幕选择记忆');
         forget.title = '清除视频字幕选择，不清除字幕缓存';
         forget.onclick = () => { if (!confirm('清除所有视频字幕选择记录？'))
-            return; choices = { enabled: choices.enabled, videos: {} }; choiceEpoch++; persistChoices(); };
+            return; choices = { enabled: choices.enabled, videos: {}, secondaryVideos: {} }; choiceEpoch++; persistChoices(); };
         memory.append(memoryMode, forget);
         row('字幕记忆', memory);
         const autoMode = toggleControl('自动匹配外挂字幕', prefs.autoMatch, '打开视频时查找同目录字幕，仅唯一匹配时自动加载', next => { prefs.autoMatch = next; if (!next)
-            cancelAuto(s); applyStyle(s); });
+            cancelAuto(rootSession(s)); applyStyle(s); });
         row('自动匹配外挂字幕', autoMode);
         const cacheRow = node('div', 'settings cache-row'), cacheControls = node('div', 'cache-controls'), cacheSize = node('span', 'cache-size', '读取中…'), clearCache = node('button', 'cache-clear', '清空');
         clearCache.type = 'button';
@@ -2105,6 +2242,9 @@
         } };
     }
     function renderMain(s, p) {
+        const root = rootSession(s);
+        const dualRow=node('div','dual-row'); dualRow.append(node('span','','双字幕'),toggleControl('双字幕',root.dualEnabled,'同时显示主字幕和副字幕',v=>setDual(root,v)));p.append(dualRow);
+        if(root.dualEnabled){const seg=node('div','seg dual-seg'); for(const [key,label] of [['primary','主字幕'],['secondary','副字幕']]){const b=node('button','',label);b.setAttribute('aria-pressed',String(root.editSlot===key));b.onclick=()=>{root.editSlot=key;menuPage='main';render();};seg.append(b);}p.append(seg,node('div','sep'));}
         const current = s.selection?.startsWith('embedded:') ? s.meta?.tracks.find(t => 'embedded:' + t.id === s.selection) : null;
         const ext = s.local.get(s.selection) || s.cloud.get(s.selection);
         const parent = (label, kind, value) => { const b = button('', () => { if (menuPage !== kind) {
@@ -2117,7 +2257,7 @@
         parent('内嵌字幕', 'embedded', current ? title(current) : '');
         parent('外挂字幕', 'external', ext?.name || '');
         parent('繁简转换', 'conversion', ({ original: '原始字幕', simplified: '简体', traditional: '繁体' })[prefs.conversion]);
-        p.append(node('div', 'sep'), button('字幕设置 ›', () => { menuPage = 'settings'; render(); }), button('关闭字幕', () => closeByUser(s), !s.selection));
+        p.append(node('div', 'sep'), button('字幕设置 ›', () => { menuPage = 'settings'; render(); }), button(root.dualEnabled ? (s.owner?'关闭副字幕':'关闭主字幕') : '关闭字幕', () => closeByUser(s), !s.selection));
     }
     function renderEmbedded(s, sub) {
         if (s.meta) {
@@ -2127,6 +2267,7 @@
                 const b = button(title(t) + (t.codec !== 'tx3g' ? `（${t.codec} 暂不支持）` : ''), () => void embedded(s, t.id), s.selection === `embedded:${t.id}`);
                 b.title = title(t);
                 b.dataset.trackId = t.id;
+                b.disabled = otherSlot(s)?.selection === `embedded:${t.id}`;
                 sub.append(b);
             }
             if (!s.meta.tracks.length)
@@ -2139,17 +2280,16 @@
     function renderExternal(s, sub, sh) {
         if (s.cloudRetry)
             sub.append(button('重试网盘字幕', () => void loadCloud(s, s.cloudRetry)), node('div', 'sep'));
-        sub.append(button('从本地导入…', () => { cancelAuto(s); sh.querySelector('.file').click(); }), button('从网盘导入…', () => openCloud(s)));
+        sub.append(button('从本地导入…', () => { cancelAuto(s); fileTarget=s; sh.querySelector('.file').click(); }), button('从网盘导入…', () => openCloud(s)));
         if (s.local.size || s.cloud.size)
             sub.append(node('div', 'sep'));
-        for (const [key, f] of [...s.local, ...s.cloud])
-            sub.append(button(f.name, () => { s.localImport?.abort(); cancelAuto(s); void external(s, f.name, f.bytes, key).catch(e => status(s, e.message)); }, s.selection === key));
+        for (const [key, f] of [...s.local, ...s.cloud]) { const b=button(f.name, () => { s.localImport?.abort(); cancelAuto(s); void external(s, f.name, f.bytes, key).catch(e => status(s, e.message)); }, s.selection === key); b.disabled=otherSlot(s)?.selection===key;sub.append(b); }
         if (s.directoryCandidates === null && validFid(s.fid)) {
             if (s.directoryError) {
-                sub.append(node('div', 'sep'), button('重试读取同目录字幕', () => { void ensureDirectorySubtitles(s, true).catch(() => {}); render(); }));
+                sub.append(node('div', 'sep'), button('重试读取同目录字幕', () => { void ensureDirectorySubtitles(rootSession(s), true).catch(() => {}); render(); }));
             }
             else {
-                if (!s.directoryPromise) void ensureDirectorySubtitles(s).catch(() => {});
+                if (!s.directoryPromise) void ensureDirectorySubtitles(rootSession(s)).catch(() => {});
                 sub.append(node('div', 'sep'), node('div', 'head', '正在读取同目录字幕…'));
             }
         }
@@ -2160,24 +2300,25 @@
                 const b = button(f.file_name, () => void loadCloud(s, f), s.selection === 'cloud:' + f.fid);
                 b.title = f.file_name;
                 b.dataset.directoryFid = f.fid;
+                b.disabled=otherSlot(s)?.selection===`cloud:${f.fid}`;
                 sub.append(b);
             }
         }
     }
     function renderConversion(s, sub) {
         for (const [mode, label] of [['original', '原始字幕'], ['simplified', '转换为简体'], ['traditional', '转换为繁体']])
-            sub.append(button(label, () => { prefs.conversion = mode; updateConversion(s); applyStyle(s); render(); }, prefs.conversion === mode));
+            sub.append(button(label, () => { prefs.conversion = mode; const root=rootSession(s);updateConversion(root);updateConversion(root.secondary);applyStyle(root);render(); }, prefs.conversion === mode));
     }
     const submenuViews = { embedded: renderEmbedded, external: renderExternal, conversion: renderConversion };
     function render() {
         if (!host || !session)
             return;
-        const s = session, sh = host.shadowRoot;
+        const root = session, s=selectedSlot(root), sh = host.shadowRoot;
         const p = sh.querySelector('.content'), sub = sh.querySelector('.sub'), panel = sh.querySelector('.panel');
         const scroll = sub.dataset.page === menuPage ? sub.scrollTop : 0;
         const mainScroll = p.dataset.page === menuPage ? p.scrollTop : 0;
         if (!open && panel.classList.contains('leaving')) {
-            renderCloud(s);
+            renderCloud(root);
             return;
         }
         const view = submenuViews[menuPage];
@@ -2204,7 +2345,7 @@
         p.scrollTop = mainScroll;
         sub.scrollTop = scroll;
         sh.querySelector('.trigger').title = s.status || '';
-        renderCloud(s);
+        renderCloud(root);
         showProgress(s);
         fitPanel();
         if (view) {
@@ -2336,7 +2477,7 @@
     function resumePlayback(s, snapshot) {
         if (s.awaitingSource)
             return;
-        if (!snapshot.same) {
+        if (!snapshot.same || snapshot.deferredSource) {
             startChoice(s);
             return;
         }
@@ -2350,6 +2491,15 @@
         s.local = snapshot.local;
         s.cloud = snapshot.cloud;
         s.localCount = snapshot.localCount;
+        if(snapshot.dual){
+            setDual(s,true,false);s.editSlot=snapshot.editSlot||'primary';
+            const sub=s.secondary, saved=snapshot.secondary;
+            sub.offset=saved.offset;sub.encoding=saved.encoding;
+            if(saved.track) void restoreChoice(sub,{kind:'embedded',track:saved.track},true);
+            else if(saved.file) void external(sub,saved.file.name,saved.file.bytes,saved.choice,null,false).catch(e=>status(sub,e.message));
+            else if(choices.enabled && choices.secondaryVideos[s.fid] && (saved.pending || !saved.choice)) void restoreChoice(sub,choices.secondaryVideos[s.fid],true);
+            render();
+        }
         if (snapshot.track) {
             void restoreChoice(s, { kind: 'embedded', track: snapshot.track }, true);
             return;
@@ -2364,11 +2514,14 @@
             return;
         }
         if (snapshot.restartAuto) {
-            startChoice(s);
+            if (!snapshot.dual) startChoice(s);
+            else if (choices.enabled && choices.videos[s.fid]) void restoreChoice(s);
+            else void autoFind(s);
             return;
         }
-        if (choices.enabled && choices.videos[s.fid])
-            void restoreChoice(s);
+        if (choices.enabled && choices.videos[s.fid]) void restoreChoice(s);
+        if (!snapshot.dual && choices.enabled && choices.secondaryVideos[s.fid])
+            void restoreSecondary(s, choices.secondaryVideos[s.fid]);
     }
     function snapshotPlayback(old, fid) {
         const same = !!(old && old.fid && old.fid === fid);
@@ -2376,7 +2529,9 @@
             return { same: false };
         const choice = old.selection;
         const track = choice?.startsWith('embedded:') && old.meta?.tracks.find(t => `embedded:${t.id}` === choice);
-        return { same, choice, track: track ? trackIdentity(track) : null,
+        const sub=old.secondary, subTrack=sub.selection?.startsWith('embedded:')&&old.meta?.tracks.find(t=>`embedded:${t.id}`===sub.selection);
+        return { same, deferredSource: old.awaitingSource || !validHostSafe(old.url), choice, track: track ? trackIdentity(track) : null,
+            dual:old.dualEnabled,editSlot:old.editSlot,secondary:{choice:sub.selection,track:subTrack?trackIdentity(subTrack):null,file:old.local.get(sub.selection)||old.cloud.get(sub.selection),offset:sub.offset,encoding:sub.encoding,pending:!!sub.job&&!sub.selection},
             file: old.local.get(choice) || old.cloud.get(choice), offset: old.offset, encoding: old.encoding,
             local: old.local, cloud: old.cloud, localCount: old.localCount, candidates: old.autoCandidates || [],
             directoryCandidates: old.directoryCandidates, fileInfo: old.fileInfo,
@@ -2417,6 +2572,7 @@
                 applyStyle(session, false);
             }
             void loadWindow(session);
+            if(session.dualEnabled) { void loadWindow(session.secondary); layoutLinked(session); }
         }
         start() {
             removeDuplicateHosts();
@@ -2436,7 +2592,7 @@
                 this.dispose(); });
             GM_registerMenuCommand('字幕菜单 / 检测内嵌字幕', () => { tick(); setOpen(true); });
             GM_registerMenuCommand('关闭脚本字幕', () => { if (session)
-                closeByUser(session); });
+                {closeByUser(session);if(session.dualEnabled)closeByUser(session.secondary);} });
             this.timer = setInterval(tick, 500);
             tick();
         }
