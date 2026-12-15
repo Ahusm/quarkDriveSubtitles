@@ -7,7 +7,7 @@ import { indexTrack } from '../parsers/mp4.mjs';
 import { api } from '../services/quark.mjs';
 import { collectSrt, exportFilename } from '../services/export.mjs';
 import { collectTrackSamples } from '../services/track-samples.mjs';
-import { diskEpoch, diskGet, diskPut, windowKey } from '../storage/subtitle-cache.mjs';
+import { diskEpoch, diskFence, diskGet, diskPut, windowKey } from '../storage/subtitle-cache.mjs';
 import { exportStatus } from '../ui/track-jobs.mjs';
 
     function saveSrtFile(text, name) {
@@ -25,6 +25,7 @@ import { exportStatus } from '../ui/track-jobs.mjs';
         const valid=()=>active(root)&&root.exportJob===job&&!ac.signal.aborted;
         const check=()=>assert(valid(),action+'已取消或播放源已变化');
         try {
+            const fence=await diskFence();check();
             const m=await metadata(root);check();
             const t=m.tracks.find(x=>x.id===id);assert(t?.codec==='tx3g','此字幕格式暂不支持导出');
             if(!root.indexes.has(id))root.indexes.set(id,indexTrack(m,t));
@@ -40,7 +41,7 @@ import { exportStatus } from '../ui/track-jobs.mjs';
             const result=await (caching?collectTrackSamples:collectSrt)({url:root.url,signal:ac.signal,version:root.mediaVersion,onRetry:(rid,event)=>{if(event)retrying.set(rid,event);else retrying.delete(rid);lastPercent=-1;show(job.done||0,job.total||1);}},root.indexes.get(id),{
                 playbackCache:root.raw.get(id),valid,conversion:job.conversion,
                 getWindow:async n=>{const k=key(n);return k?diskGet(k):null;},
-                putWindow:async(n,entries)=>{const k=key(n);if(k&&valid()){if(!await diskPut(k,entries,new TextEncoder().encode(JSON.stringify(entries)).length+256,cacheEpoch))persisted=false;}else persisted=false;},
+                putWindow:async(n,entries)=>{const k=key(n);if(k&&valid()){if(!await diskPut(k,entries,new TextEncoder().encode(JSON.stringify(entries)).length+256,cacheEpoch,fence))persisted=false;}else persisted=false;},
                 onProgress:(done,total)=>{job.done=done;job.total=total;show(done,total);}
             });
             check();

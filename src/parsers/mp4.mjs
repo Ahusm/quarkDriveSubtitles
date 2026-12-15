@@ -359,11 +359,11 @@ import { registerTimeline } from '../core/timeline.mjs';
             reader.releaseLock();
         }
     }
-    async function storeMoov(key, buffer, epoch = diskEpoch) {
+    async function storeMoov(key, buffer, epoch = diskEpoch, fence = undefined) {
         if (epoch !== diskEpoch)
             return false;
         const value = await packMoov(buffer);
-        return diskPut(key, value, (value instanceof ArrayBuffer ? value.byteLength : value.bytes.byteLength) + 256, epoch);
+        return diskPut(key, value, (value instanceof ArrayBuffer ? value.byteLength : value.bytes.byteLength) + 256, epoch, fence);
     }
     function indexTrack(meta, t) { assert(t.codec === 'tx3g' && t.scale > 0, '暂不支持该内嵌编码'); return registerTimeline(select(meta.v, t, samples(meta.v, t), meta.movieScale, 0, Infinity).list.sort((a, b) => a.start - b.start)); }
 

@@ -1,5 +1,5 @@
 import { active, ensure, rootSession, status, title } from './session-utils.mjs';
-import { assetKey, diskDrop, diskEpoch, diskGet, diskPut, windowKey } from '../storage/subtitle-cache.mjs';
+import { assetKey, diskDrop, diskFence, diskEpoch, diskGet, diskPut, windowKey } from '../storage/subtitle-cache.mjs';
 import { progressEnd, progressRetry, progressStart, progressUpdate } from '../ui/progress.mjs';
 import { WINDOW, assert, cancelled, readRange, validHost } from '../core/transport.mjs';
 import { compactMoov, indexTrack, parseMetadata, readMoov, storeMoov, unpackMoov } from '../parsers/mp4.mjs';
@@ -29,6 +29,7 @@ import { extract } from '../services/extraction.mjs';
                     const source = { url: s.url, signal: s.life.signal, onRetry: (id, event) => progressRetry(s, 'metadata', token, id, event) };
                     let version = null;
                     source.onRangeInfo = info => { version = info; };
+                    const fence = await diskFence();
                     const head = await readRange(source, 0, 15, () => active(s));
                     delete source.onRangeInfo;
                     ensure(s);
@@ -50,12 +51,12 @@ import { extract } from '../services/extraction.mjs';
                                 s.meta = compact.byteLength < buffer.byteLength ? parseMetadata(new DataView(compact)) : parsed;
                                 s.diskHit = true;
                                 if (compact.byteLength < buffer.byteLength || (hit instanceof ArrayBuffer && typeof CompressionStream === 'function' && typeof DecompressionStream === 'function' && compact.byteLength >= 1024))
-                                    void storeMoov(cacheKey, compact, cacheEpoch);
+                                    void storeMoov(cacheKey, compact, cacheEpoch, fence);
                             }
                             catch (e) {
                                 ensure(s);
                                 if (cacheEpoch === diskEpoch)
-                                    await diskDrop(cacheKey);
+                                    await diskDrop(cacheKey, fence);
                             }
                         }
                     }
@@ -67,7 +68,7 @@ import { extract } from '../services/extraction.mjs';
                         const compact = compactMoov(parsed);
                         s.meta = parseMetadata(new DataView(compact));
                         if (s.diskAsset)
-                            void storeMoov(s.diskAsset + ':moov', compact, cacheEpoch);
+                            void storeMoov(s.diskAsset + ':moov', compact, cacheEpoch, fence);
                     }
                     ensure(s);
                     status(s, s.meta.tracks.length ? `检测到 ${s.meta.tracks.length} 条内嵌字幕${s.diskHit ? '（缓存）' : ''}` : '未找到内嵌字幕');
@@ -143,6 +144,7 @@ import { extract } from '../services/extraction.mjs';
         }
         let token = null, failedWindow = null;
         try {
+            const fence = await diskFence();
             for (const n of missing) {
                 failedWindow = n;
                 if (ac.signal.aborted)
@@ -168,7 +170,7 @@ import { extract } from '../services/extraction.mjs';
                     if (diskKey && cacheEpoch === diskEpoch) {
                         const entries = windowEntries(idx, n, cache);
                         if (entries.length > before)
-                            void diskPut(diskKey, entries, new TextEncoder().encode(JSON.stringify(entries)).length + 256, cacheEpoch);
+                            void diskPut(diskKey, entries, new TextEncoder().encode(JSON.stringify(entries)).length + 256, cacheEpoch, fence);
                     }
                 }
                 if (!active(s) || s.job !== job || ac.signal.aborted)

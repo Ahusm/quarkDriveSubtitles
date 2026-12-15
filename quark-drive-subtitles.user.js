@@ -218,6 +218,43 @@
     // Versioned disk cache: no playback URL, credentials or translated cues stored.
     const DISK_NAME = 'qds-embedded-cache-v1', DISK_LIMIT = 128 * MiB, DISK_TTL = 30 * 86400000;
     let diskEpoch = 0, diskRevision = 0;
+    // A single durable deletion fence avoids unbounded per-video tombstones.
+    // It conservatively invalidates outstanding writes to unrelated scopes too,
+    // without removing any unrelated data. Stored outside the LRU catalog.
+    const DISK_FENCE = '!deletion-generation';
+    async function diskFence() {
+        return diskRun('readonly', async data => (await idbReq(data.get(DISK_FENCE))) ?? 0);
+    }
+    function scopeMatches(key, asset, track) {
+        return key.startsWith(asset + ':') && (track == null || key.startsWith(`${asset}:track:${track}:`));
+    }
+    async function diskScopes() {
+        return diskRun('readonly', async (data, cat) => {
+            const assets = new Map(), now = Date.now();
+            for (const e of await idbReq(cat.getAll())) {
+                const match = /^([a-f0-9]{64}):(?:moov|track:(\d+):window:\d+)$/.exec(e.key);
+                if (!match || now-e.at>DISK_TTL) continue;
+                const asset=match[1], id=match[2] == null ? null : Number(match[2]);
+                if (!assets.has(asset)) assets.set(asset,{asset,bytes:0,tracks:new Map()});
+                const entry=assets.get(asset);entry.bytes+=e.bytes;
+                if (id!==null) {const t=entry.tracks.get(id)||{id,bytes:0,windows:0};t.bytes+=e.bytes;t.windows++;entry.tracks.set(id,t);}
+            }
+            return [...assets.values()].map(e=>({...e,tracks:[...e.tracks.values()]}));
+        });
+    }
+    async function diskDeleteScope(asset, track=null) {
+        if (!/^[a-f0-9]{64}$/.test(asset) || (track!==null && (!Number.isSafeInteger(track)||track<0))) return false;
+        return diskDeleteMatching(key=>scopeMatches(key,asset,track));
+    }
+    async function diskDeleteMatching(matches) {
+        diskEpoch++; diskRevision++;
+        return diskRun('readwrite', async (data,cat)=>{
+            const fence=(await idbReq(data.get(DISK_FENCE)))??0;
+            for (const e of await idbReq(cat.getAll())) if(matches(e.key)){data.delete(e.key);cat.delete(e.key);}
+            data.put(fence+1,DISK_FENCE);
+            return true;
+        });
+    }
     const openSubtitleDb = createIdbConnection(DISK_NAME, db => {
         db.createObjectStore('data'); db.createObjectStore('catalog', {keyPath:'key'});
     });
@@ -243,12 +280,14 @@
             return value;
         });
     }
-    async function diskPut(key, value, bytes, epoch = diskEpoch) {
+    async function diskPut(key, value, bytes, epoch = diskEpoch, fence = undefined) {
         if (epoch !== diskEpoch || !Number.isSafeInteger(bytes) || bytes <= 0 || bytes > DISK_LIMIT)
             return false;
         const result = await diskRun('readwrite', async (data, cat) => {
             if (epoch !== diskEpoch)
                 return false;
+            const currentFence = (await idbReq(data.get(DISK_FENCE))) ?? 0;
+            if (fence !== undefined && fence !== currentFence) return false;
             const entries = await idbReq(cat.getAll());
             if (epoch !== diskEpoch)
                 return false;
@@ -294,7 +333,7 @@
         if(result)diskRevision++;
         return result;
     }
-    async function diskDrop(key) { const result=await diskRun('readwrite', async (data, cat) => { data.delete(key); cat.delete(key); return true; }); if(result)diskRevision++; return result; }
+    async function diskDrop(key, fence = undefined) { const result=await diskRun('readwrite', async (data, cat) => { if(fence!==undefined && fence!==((await idbReq(data.get(DISK_FENCE)))??0))return false; data.delete(key); cat.delete(key); return true; }); if(result)diskRevision++; return result; }
     async function diskStats() { return diskRun('readwrite', async (data, cat) => { let bytes = 0, count = 0; const assets = new Set(); for (const e of await idbReq(cat.getAll())) {
         if (Date.now() - e.at > DISK_TTL) {
             data.delete(e.key);
@@ -305,7 +344,7 @@
         count++;
         assets.add(e.key.split(':')[0]);
     } return { bytes, count, assets: assets.size }; }); }
-    async function diskClear() { diskEpoch++; diskRevision++; return diskRun('readwrite', async (data, cat) => { data.clear(); cat.clear(); return true; }); }
+    async function diskClear() { return diskDeleteMatching(()=>true); }
     // Read only this validated media version, without touching LRU timestamps.
     // Validate the actual stored samples against their timeline window; old
     // caches need no migration and missing/corrupt records never count as hits.
@@ -753,11 +792,11 @@
             reader.releaseLock();
         }
     }
-    async function storeMoov(key, buffer, epoch = diskEpoch) {
+    async function storeMoov(key, buffer, epoch = diskEpoch, fence = undefined) {
         if (epoch !== diskEpoch)
             return false;
         const value = await packMoov(buffer);
-        return diskPut(key, value, (value instanceof ArrayBuffer ? value.byteLength : value.bytes.byteLength) + 256, epoch);
+        return diskPut(key, value, (value instanceof ArrayBuffer ? value.byteLength : value.bytes.byteLength) + 256, epoch, fence);
     }
     function indexTrack(meta, t) { assert(t.codec === 'tx3g' && t.scale > 0, '暂不支持该内嵌编码'); return registerTimeline(select(meta.v, t, samples(meta.v, t), meta.movieScale, 0, Infinity).list.sort((a, b) => a.start - b.start)); }
     // Module: services/extraction.mjs
@@ -1332,7 +1371,7 @@
     // Module: test-api.mjs
     // Node test harness imports the exact shipped implementation, not a copy.
     if (typeof module === 'object' && module.exports) {
-        module.exports = { coverageKeys, coverageLabel, trackCoverage, diskCoverage, registerTimeline, timelineWindow, scaleAssDocument, normalizeAssScale, convertAssDocument, exportRanges, collectSrt, collectTrackSamples, srtTime, srtBlock, exportFilename, normalizeStyle, readStyle, captionShadow, captionCss, measureFont, directorySubtitles, listSubtitleFolder, autoMatches, automaticAllowed, readChoices, saveChoice, matchPreference, trackIdentity, validChoice, diskOpen, diskGet, diskPut, diskDrop, diskStats, diskClear, assetKey, windowKey, windowEntries, mergeWindow, convertChinese, cueText, trackDescription, request, readRange, readMoov, parseMetadata, compactMoov, packMoov, unpackMoov, storeMoov, indexTrack, extract, decode, decodeFile, parseExternal, pool, ranges, matching, listFolder, cloudFile };
+        module.exports = { coverageKeys, coverageLabel, trackCoverage, diskFence, diskScopes, diskDeleteScope, diskCoverage, registerTimeline, timelineWindow, scaleAssDocument, normalizeAssScale, convertAssDocument, exportRanges, collectSrt, collectTrackSamples, srtTime, srtBlock, exportFilename, normalizeStyle, readStyle, captionShadow, captionCss, measureFont, directorySubtitles, listSubtitleFolder, autoMatches, automaticAllowed, readChoices, saveChoice, matchPreference, trackIdentity, validChoice, diskOpen, diskGet, diskPut, diskDrop, diskStats, diskClear, assetKey, windowKey, windowEntries, mergeWindow, convertChinese, cueText, trackDescription, request, readRange, readMoov, parseMetadata, compactMoov, packMoov, unpackMoov, storeMoov, indexTrack, extract, decode, decodeFile, parseExternal, pool, ranges, matching, listFolder, cloudFile };
         return;
     }
     // Module: browser/bootstrap.mjs
@@ -1945,6 +1984,7 @@
                     const source = { url: s.url, signal: s.life.signal, onRetry: (id, event) => progressRetry(s, 'metadata', token, id, event) };
                     let version = null;
                     source.onRangeInfo = info => { version = info; };
+                    const fence = await diskFence();
                     const head = await readRange(source, 0, 15, () => active(s));
                     delete source.onRangeInfo;
                     ensure(s);
@@ -1966,12 +2006,12 @@
                                 s.meta = compact.byteLength < buffer.byteLength ? parseMetadata(new DataView(compact)) : parsed;
                                 s.diskHit = true;
                                 if (compact.byteLength < buffer.byteLength || (hit instanceof ArrayBuffer && typeof CompressionStream === 'function' && typeof DecompressionStream === 'function' && compact.byteLength >= 1024))
-                                    void storeMoov(cacheKey, compact, cacheEpoch);
+                                    void storeMoov(cacheKey, compact, cacheEpoch, fence);
                             }
                             catch (e) {
                                 ensure(s);
                                 if (cacheEpoch === diskEpoch)
-                                    await diskDrop(cacheKey);
+                                    await diskDrop(cacheKey, fence);
                             }
                         }
                     }
@@ -1983,7 +2023,7 @@
                         const compact = compactMoov(parsed);
                         s.meta = parseMetadata(new DataView(compact));
                         if (s.diskAsset)
-                            void storeMoov(s.diskAsset + ':moov', compact, cacheEpoch);
+                            void storeMoov(s.diskAsset + ':moov', compact, cacheEpoch, fence);
                     }
                     ensure(s);
                     status(s, s.meta.tracks.length ? `检测到 ${s.meta.tracks.length} 条内嵌字幕${s.diskHit ? '（缓存）' : ''}` : '未找到内嵌字幕');
@@ -2059,6 +2099,7 @@
         }
         let token = null, failedWindow = null;
         try {
+            const fence = await diskFence();
             for (const n of missing) {
                 failedWindow = n;
                 if (ac.signal.aborted)
@@ -2084,7 +2125,7 @@
                     if (diskKey && cacheEpoch === diskEpoch) {
                         const entries = windowEntries(idx, n, cache);
                         if (entries.length > before)
-                            void diskPut(diskKey, entries, new TextEncoder().encode(JSON.stringify(entries)).length + 256, cacheEpoch);
+                            void diskPut(diskKey, entries, new TextEncoder().encode(JSON.stringify(entries)).length + 256, cacheEpoch, fence);
                     }
                 }
                 if (!active(s) || s.job !== job || ac.signal.aborted)
@@ -2139,6 +2180,7 @@
         const valid=()=>active(root)&&root.exportJob===job&&!ac.signal.aborted;
         const check=()=>assert(valid(),action+'已取消或播放源已变化');
         try {
+            const fence=await diskFence();check();
             const m=await metadata(root);check();
             const t=m.tracks.find(x=>x.id===id);assert(t?.codec==='tx3g','此字幕格式暂不支持导出');
             if(!root.indexes.has(id))root.indexes.set(id,indexTrack(m,t));
@@ -2154,7 +2196,7 @@
             const result=await (caching?collectTrackSamples:collectSrt)({url:root.url,signal:ac.signal,version:root.mediaVersion,onRetry:(rid,event)=>{if(event)retrying.set(rid,event);else retrying.delete(rid);lastPercent=-1;show(job.done||0,job.total||1);}},root.indexes.get(id),{
                 playbackCache:root.raw.get(id),valid,conversion:job.conversion,
                 getWindow:async n=>{const k=key(n);return k?diskGet(k):null;},
-                putWindow:async(n,entries)=>{const k=key(n);if(k&&valid()){if(!await diskPut(k,entries,new TextEncoder().encode(JSON.stringify(entries)).length+256,cacheEpoch))persisted=false;}else persisted=false;},
+                putWindow:async(n,entries)=>{const k=key(n);if(k&&valid()){if(!await diskPut(k,entries,new TextEncoder().encode(JSON.stringify(entries)).length+256,cacheEpoch,fence))persisted=false;}else persisted=false;},
                 onProgress:(done,total)=>{job.done=done;job.total=total;show(done,total);}
             });
             check();
@@ -2693,7 +2735,7 @@
     // Their height can change (including after a switch or a reset), putting
     // a stationary pointer outside the new rectangle. Native select/color
     // pickers can also move focus outside the card while editing.
-    function isSettingsPage() { return viewState.menuPage === 'settings' || viewState.menuPage === 'advanced' || ['export','tools','storage','cache'].includes(viewState.menuPage); }
+    function isSettingsPage() { return viewState.menuPage === 'settings' || viewState.menuPage === 'advanced' || ['export','tools','storage','cache','cacheManage'].includes(viewState.menuPage); }
     function scheduleHoverClose() {
         clearTimeout(runtimeState.closeTimer);
         if (!runtimeState.open || viewState.cloudOpen || isSettingsPage()) return;
@@ -3098,12 +3140,40 @@
             detail:x=>`已用 ${formatCacheSize(x.bytes)} / ${DISK_LIMIT / MiB} MiB · ${x.assets} 个媒体版本`,
             unavailable:'本地字幕缓存不可用'
         });
+        p.append(button('按视频及轨道管理缓存 ›',()=>{navigateSettings('cacheManage');const root=rootSession(s);if(!root.meta&&!root.metaPromise)void metadata(root).then(()=>{if(active(root)&&viewState.menuPage==='cacheManage')render();}).catch(()=>{});}));
         appendCacheRow(p,{
             label:'ASS 引擎缓存',read:assCacheStats,clear:assCacheClear,
             prompt:'清空 ASS 引擎及字体缓存？当前渲染不受影响，下次刷新后重新下载。',
             detail:x=>`${x.count}/4 个资源 · 90 天有效 · 与字幕缓存独立`,
             unavailable:'引擎缓存不可用，将使用网络加载'
         });
+    }
+    function renderCacheManage(root,p) {
+        const head=node('div','setting-head');head.append(button('‹ 缓存管理',()=>navigateSettings('storage')));p.append(head);
+        const list=node('div');p.append(list);
+        const refresh=async()=>{
+            const scopes=await diskScopes();if(!list.isConnected)return;
+            list.replaceChildren();
+            if(!scopes){list.append(node('div','settings','本地缓存不可用'));return;}
+            if(!scopes.length){list.append(node('div','settings','暂无持久化字幕缓存'));return;}
+            const remove=async(asset,id)=>{
+                if(!confirm('删除此范围的持久化缓存？已加载的字幕不受影响。'))return;
+                if(!await diskDeleteScope(asset,id)){list.append(node('div','settings','删除失败'));return;}
+                await refresh();
+            };
+            scopes.sort((a,b)=>Number(b.asset===root.diskAsset)-Number(a.asset===root.diskAsset)||b.bytes-a.bytes);
+            for(const e of scopes){
+                const current=e.asset===root.diskAsset;
+                const name=current?'当前视频':`媒体版本 ${e.asset.slice(0,12)}`;
+                const section=node('div','settings cache-row');section.title=e.asset;
+                section.append(node('span','',name),button(`${formatCacheSize(e.bytes)} · 删除`,()=>void remove(e.asset,null)));list.append(section);
+                for(const t of e.tracks){
+                    const track=current&&root.meta?.tracks.find(x=>x.id===t.id);
+                    const row=node('div','settings cache-row');row.append(node('span','',track?title(track):`轨道 ${t.id}`),button(`${formatCacheSize(t.bytes)} · 删除`,()=>void remove(e.asset,t.id)));
+                    row.title=`${t.windows} 个已存储窗口（不代表完整覆盖率）`;list.append(row);
+                }
+            }
+        };void refresh();
     }
     const formatCacheSize=bytes=>bytes===0?'0 B':bytes<1024?`${bytes} B`:bytes<MiB?`${(bytes/1024).toFixed(1)} KiB`:`${(bytes/MiB).toFixed(1)} MiB`;
     function appendCacheRow(parent,{label,read,clear,prompt,detail,unavailable}) {
@@ -3285,6 +3355,8 @@
             renderAdvanced(s,p);
         else if (viewState.menuPage === 'storage')
             renderStorage(s,p);
+        else if (viewState.menuPage === 'cacheManage')
+            renderCacheManage(root,p);
         else if (viewState.menuPage === 'tools')
             renderTools(root,p);
         else if (viewState.menuPage === 'cache')

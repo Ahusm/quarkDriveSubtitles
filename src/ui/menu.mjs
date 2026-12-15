@@ -9,7 +9,7 @@ import { refreshCues, updateConversion } from '../renderers/native.mjs';
 import { normalizeAssScale } from '../core/conversion.mjs';
 import { cancelAuto, choiceState, closeByUser, ensureDirectorySubtitles, persistChoices } from '../browser/choice-controller.mjs';
 import { assCacheClear, assCacheStats, assEligible, reconcileAss, showAssDiagnostic, updateAssStatus } from '../renderers/ass.mjs';
-import { DISK_LIMIT, diskClear, diskStats } from '../storage/subtitle-cache.mjs';
+import { DISK_LIMIT, diskClear, diskStats, diskScopes, diskDeleteScope } from '../storage/subtitle-cache.mjs';
 import { MiB } from '../core/transport.mjs';
 import { setDual } from '../browser/session.mjs';
 import { embedded, metadata, retryWindow } from '../browser/embedded.mjs';
@@ -290,12 +290,40 @@ import { showProgress } from './progress.mjs';
             detail:x=>`已用 ${formatCacheSize(x.bytes)} / ${DISK_LIMIT / MiB} MiB · ${x.assets} 个媒体版本`,
             unavailable:'本地字幕缓存不可用'
         });
+        p.append(button('按视频及轨道管理缓存 ›',()=>{navigateSettings('cacheManage');const root=rootSession(s);if(!root.meta&&!root.metaPromise)void metadata(root).then(()=>{if(active(root)&&viewState.menuPage==='cacheManage')render();}).catch(()=>{});}));
         appendCacheRow(p,{
             label:'ASS 引擎缓存',read:assCacheStats,clear:assCacheClear,
             prompt:'清空 ASS 引擎及字体缓存？当前渲染不受影响，下次刷新后重新下载。',
             detail:x=>`${x.count}/4 个资源 · 90 天有效 · 与字幕缓存独立`,
             unavailable:'引擎缓存不可用，将使用网络加载'
         });
+    }
+    function renderCacheManage(root,p) {
+        const head=node('div','setting-head');head.append(button('‹ 缓存管理',()=>navigateSettings('storage')));p.append(head);
+        const list=node('div');p.append(list);
+        const refresh=async()=>{
+            const scopes=await diskScopes();if(!list.isConnected)return;
+            list.replaceChildren();
+            if(!scopes){list.append(node('div','settings','本地缓存不可用'));return;}
+            if(!scopes.length){list.append(node('div','settings','暂无持久化字幕缓存'));return;}
+            const remove=async(asset,id)=>{
+                if(!confirm('删除此范围的持久化缓存？已加载的字幕不受影响。'))return;
+                if(!await diskDeleteScope(asset,id)){list.append(node('div','settings','删除失败'));return;}
+                await refresh();
+            };
+            scopes.sort((a,b)=>Number(b.asset===root.diskAsset)-Number(a.asset===root.diskAsset)||b.bytes-a.bytes);
+            for(const e of scopes){
+                const current=e.asset===root.diskAsset;
+                const name=current?'当前视频':`媒体版本 ${e.asset.slice(0,12)}`;
+                const section=node('div','settings cache-row');section.title=e.asset;
+                section.append(node('span','',name),button(`${formatCacheSize(e.bytes)} · 删除`,()=>void remove(e.asset,null)));list.append(section);
+                for(const t of e.tracks){
+                    const track=current&&root.meta?.tracks.find(x=>x.id===t.id);
+                    const row=node('div','settings cache-row');row.append(node('span','',track?title(track):`轨道 ${t.id}`),button(`${formatCacheSize(t.bytes)} · 删除`,()=>void remove(e.asset,t.id)));
+                    row.title=`${t.windows} 个已存储窗口（不代表完整覆盖率）`;list.append(row);
+                }
+            }
+        };void refresh();
     }
     const formatCacheSize=bytes=>bytes===0?'0 B':bytes<1024?`${bytes} B`:bytes<MiB?`${(bytes/1024).toFixed(1)} KiB`:`${(bytes/MiB).toFixed(1)} MiB`;
     function appendCacheRow(parent,{label,read,clear,prompt,detail,unavailable}) {
@@ -477,6 +505,8 @@ import { showProgress } from './progress.mjs';
             renderAdvanced(s,p);
         else if (viewState.menuPage === 'storage')
             renderStorage(s,p);
+        else if (viewState.menuPage === 'cacheManage')
+            renderCacheManage(root,p);
         else if (viewState.menuPage === 'tools')
             renderTools(root,p);
         else if (viewState.menuPage === 'cache')

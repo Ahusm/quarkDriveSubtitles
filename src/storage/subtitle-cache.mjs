@@ -6,6 +6,43 @@ import { createIdbConnection, idbReq, runIdbTransaction } from './idb.mjs';
     // Versioned disk cache: no playback URL, credentials or translated cues stored.
     const DISK_NAME = 'qds-embedded-cache-v1', DISK_LIMIT = 128 * MiB, DISK_TTL = 30 * 86400000;
     let diskEpoch = 0, diskRevision = 0;
+    // A single durable deletion fence avoids unbounded per-video tombstones.
+    // It conservatively invalidates outstanding writes to unrelated scopes too,
+    // without removing any unrelated data. Stored outside the LRU catalog.
+    const DISK_FENCE = '!deletion-generation';
+    async function diskFence() {
+        return diskRun('readonly', async data => (await idbReq(data.get(DISK_FENCE))) ?? 0);
+    }
+    function scopeMatches(key, asset, track) {
+        return key.startsWith(asset + ':') && (track == null || key.startsWith(`${asset}:track:${track}:`));
+    }
+    async function diskScopes() {
+        return diskRun('readonly', async (data, cat) => {
+            const assets = new Map(), now = Date.now();
+            for (const e of await idbReq(cat.getAll())) {
+                const match = /^([a-f0-9]{64}):(?:moov|track:(\d+):window:\d+)$/.exec(e.key);
+                if (!match || now-e.at>DISK_TTL) continue;
+                const asset=match[1], id=match[2] == null ? null : Number(match[2]);
+                if (!assets.has(asset)) assets.set(asset,{asset,bytes:0,tracks:new Map()});
+                const entry=assets.get(asset);entry.bytes+=e.bytes;
+                if (id!==null) {const t=entry.tracks.get(id)||{id,bytes:0,windows:0};t.bytes+=e.bytes;t.windows++;entry.tracks.set(id,t);}
+            }
+            return [...assets.values()].map(e=>({...e,tracks:[...e.tracks.values()]}));
+        });
+    }
+    async function diskDeleteScope(asset, track=null) {
+        if (!/^[a-f0-9]{64}$/.test(asset) || (track!==null && (!Number.isSafeInteger(track)||track<0))) return false;
+        return diskDeleteMatching(key=>scopeMatches(key,asset,track));
+    }
+    async function diskDeleteMatching(matches) {
+        diskEpoch++; diskRevision++;
+        return diskRun('readwrite', async (data,cat)=>{
+            const fence=(await idbReq(data.get(DISK_FENCE)))??0;
+            for (const e of await idbReq(cat.getAll())) if(matches(e.key)){data.delete(e.key);cat.delete(e.key);}
+            data.put(fence+1,DISK_FENCE);
+            return true;
+        });
+    }
     const openSubtitleDb = createIdbConnection(DISK_NAME, db => {
         db.createObjectStore('data'); db.createObjectStore('catalog', {keyPath:'key'});
     });
@@ -31,12 +68,14 @@ import { createIdbConnection, idbReq, runIdbTransaction } from './idb.mjs';
             return value;
         });
     }
-    async function diskPut(key, value, bytes, epoch = diskEpoch) {
+    async function diskPut(key, value, bytes, epoch = diskEpoch, fence = undefined) {
         if (epoch !== diskEpoch || !Number.isSafeInteger(bytes) || bytes <= 0 || bytes > DISK_LIMIT)
             return false;
         const result = await diskRun('readwrite', async (data, cat) => {
             if (epoch !== diskEpoch)
                 return false;
+            const currentFence = (await idbReq(data.get(DISK_FENCE))) ?? 0;
+            if (fence !== undefined && fence !== currentFence) return false;
             const entries = await idbReq(cat.getAll());
             if (epoch !== diskEpoch)
                 return false;
@@ -82,7 +121,7 @@ import { createIdbConnection, idbReq, runIdbTransaction } from './idb.mjs';
         if(result)diskRevision++;
         return result;
     }
-    async function diskDrop(key) { const result=await diskRun('readwrite', async (data, cat) => { data.delete(key); cat.delete(key); return true; }); if(result)diskRevision++; return result; }
+    async function diskDrop(key, fence = undefined) { const result=await diskRun('readwrite', async (data, cat) => { if(fence!==undefined && fence!==((await idbReq(data.get(DISK_FENCE)))??0))return false; data.delete(key); cat.delete(key); return true; }); if(result)diskRevision++; return result; }
     async function diskStats() { return diskRun('readwrite', async (data, cat) => { let bytes = 0, count = 0; const assets = new Set(); for (const e of await idbReq(cat.getAll())) {
         if (Date.now() - e.at > DISK_TTL) {
             data.delete(e.key);
@@ -93,7 +132,7 @@ import { createIdbConnection, idbReq, runIdbTransaction } from './idb.mjs';
         count++;
         assets.add(e.key.split(':')[0]);
     } return { bytes, count, assets: assets.size }; }); }
-    async function diskClear() { diskEpoch++; diskRevision++; return diskRun('readwrite', async (data, cat) => { data.clear(); cat.clear(); return true; }); }
+    async function diskClear() { return diskDeleteMatching(()=>true); }
     // Read only this validated media version, without touching LRU timestamps.
     // Validate the actual stored samples against their timeline window; old
     // caches need no migration and missing/corrupt records never count as hits.
@@ -133,4 +172,4 @@ import { createIdbConnection, idbReq, runIdbTransaction } from './idb.mjs';
     }
     function windowKey(asset, id, n) { return `${asset}:track:${id}:window:${n}`; }
 
-export { diskRevision, diskCoverage, diskEpoch, diskPut, diskOpen, diskGet, diskDrop, diskStats, diskClear, assetKey, windowKey, DISK_LIMIT };
+export { diskFence, diskScopes, diskDeleteScope, diskRevision, diskCoverage, diskEpoch, diskPut, diskOpen, diskGet, diskDrop, diskStats, diskClear, assetKey, windowKey, DISK_LIMIT };
