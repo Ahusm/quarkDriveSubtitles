@@ -1463,10 +1463,33 @@
     function measureFont(style,h) {
         return `${style.bold?'bold ':''}${Math.max(12,h*.05)*sizeFactors[style.size]}px ${FONT_OPTIONS[style.font][1] || 'sans-serif'}`;
     }
+    // Module: core/ass-fonts.mjs
+// Local fonts are deliberately session-only. Validate SFNT structure before
+// handing bytes to the third-party font parser; do not infer names from filenames.
+const ASS_LOCAL_FONT_LIMIT=8*1024*1024, ASS_LOCAL_TOTAL_LIMIT=16*1024*1024, ASS_LOCAL_FONT_COUNT=4;
+function assFontTable(bytes){
+    if(!(bytes instanceof Uint8Array)||bytes.byteLength<12||bytes.byteLength>ASS_LOCAL_FONT_LIMIT)throw Error('字体为空或超过 8 MiB');
+    const v=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength),magic=v.getUint32(0),count=v.getUint16(4);
+    if(![0x00010000,0x4f54544f].includes(magic)||!count||count>256||12+count*16>v.byteLength)throw Error('不是受支持的单体 TTF / OTF 字体');
+    const tables=new Map();
+    for(let i=0;i<count;i++){
+        const p=12+i*16,tag=v.getUint32(p),offset=v.getUint32(p+8),size=v.getUint32(p+12);
+        if(offset>v.byteLength||size>v.byteLength-offset||tables.has(tag))throw Error('字体表损坏');
+        tables.set(tag,{offset,size});
+    }
+    if(!tables.has(0x6e616d65)||!tables.has(0x636d6170)||!tables.has(0x68656164))throw Error('字体缺少必要数据表');
+    return {v,tables};
+}
+function validateAssFontFiles(files){
+    if(files.length>ASS_LOCAL_FONT_COUNT)throw Error('最多选择 4 个字体');
+    let total=0;
+    for(const f of files){if(!/\.(ttf|otf)$/i.test(f.name)||!Number.isSafeInteger(f.size)||f.size<=0||f.size>ASS_LOCAL_FONT_LIMIT)throw Error('仅支持不超过 8 MiB 的 TTF / OTF 字体');total+=f.size;}
+    if(total>ASS_LOCAL_TOTAL_LIMIT)throw Error('字体总大小不能超过 16 MiB');
+}
     // Module: test-api.mjs
     // Node test harness imports the exact shipped implementation, not a copy.
     if (typeof module === 'object' && module.exports) {
-        module.exports = { coverageKeys, coverageLabel, trackCoverage, preloadWindows, createRangeScheduler, diskFence, diskScopes, diskDeleteScope, diskCoverage, registerTimeline, timelineWindow, scaleAssDocument, normalizeAssScale, convertAssDocument, exportRanges, collectSrt, collectTrackSamples, srtTime, srtBlock, exportFilename, normalizeStyle, readStyle, captionShadow, captionCss, measureFont, directorySubtitles, listSubtitleFolder, autoMatches, automaticAllowed, readChoices, saveChoice, matchPreference, trackIdentity, validChoice, diskOpen, diskGet, diskPut, diskDrop, diskStats, diskClear, assetKey, windowKey, windowEntries, mergeWindow, convertChinese, cueText, trackDescription, request, readRange, readMoov, parseMetadata, compactMoov, packMoov, unpackMoov, storeMoov, indexTrack, extract, decode, decodeFile, parseExternal, pool, ranges, matching, listFolder, cloudFile };
+        module.exports = { assFontTable, validateAssFontFiles, coverageKeys, coverageLabel, trackCoverage, preloadWindows, createRangeScheduler, diskFence, diskScopes, diskDeleteScope, diskCoverage, registerTimeline, timelineWindow, scaleAssDocument, normalizeAssScale, convertAssDocument, exportRanges, collectSrt, collectTrackSamples, srtTime, srtBlock, exportFilename, normalizeStyle, readStyle, captionShadow, captionCss, measureFont, directorySubtitles, listSubtitleFolder, autoMatches, automaticAllowed, readChoices, saveChoice, matchPreference, trackIdentity, validChoice, diskOpen, diskGet, diskPut, diskDrop, diskStats, diskClear, assetKey, windowKey, windowEntries, mergeWindow, convertChinese, cueText, trackDescription, request, readRange, readMoov, parseMetadata, compactMoov, packMoov, unpackMoov, storeMoov, indexTrack, extract, decode, decodeFile, parseExternal, pool, ranges, matching, listFolder, cloudFile };
         return;
     }
     // Module: browser/bootstrap.mjs
@@ -1807,7 +1830,26 @@
         })().catch(e=>{if(assAssetsPromise===pending)assAssetsPromise=null;throw e;}).finally(()=>{if(assAssetsAbort===ac)assAssetsAbort=null;});
         assAssetsPromise=pending;return pending;
     }
-    function releaseAssAssets(){const pending=assAssetsPromise;assAssetsPromise=null;assAssetsAbort?.abort();assAssetsAbort=null;pending?.then(x=>{for(const url of x.urls)URL.revokeObjectURL(url);},()=>{});}
+    let assLocalFonts=[],assFontEpoch=0,assFontRevision=0;
+    function localAssFontCount(){return assLocalFonts.length;}
+    async function replaceLocalAssFonts(files){
+        const epoch=++assFontEpoch;validateAssFontFiles(files);
+        const next=[];
+        try{
+            for(const file of files){
+                const bytes=new Uint8Array(await file.arrayBuffer());
+                if(epoch!==assFontEpoch)throw cancelled();
+                assFontTable(bytes);
+                next.push({url:URL.createObjectURL(new Blob([bytes],{type:'application/octet-stream'}))});
+            }
+            if(epoch!==assFontEpoch)throw cancelled();
+        }catch(e){for(const f of next)URL.revokeObjectURL(f.url);throw e;}
+        const old=assLocalFonts;assLocalFonts=next;assFontRevision++;
+        const root=runtimeState.session;
+        if(root){for(const slot of [root,root.secondary]){disposeAss(slot);slot.assFailure=null;}reconcileAss(root);}
+        for(const f of old)URL.revokeObjectURL(f.url);
+    }
+    function releaseAssAssets(){assFontEpoch++;assFontRevision++;for(const f of assLocalFonts)URL.revokeObjectURL(f.url);assLocalFonts=[];const pending=assAssetsPromise;assAssetsPromise=null;assAssetsAbort?.abort();assAssetsAbort=null;pending?.then(x=>{for(const url of x.urls)URL.revokeObjectURL(url);},()=>{});}
     function assBlockReason(s){
         if(!s||!active(s))return '无活动视频';
         if(!viewState.prefs.assEffects)return '特效开关已关闭';
@@ -1938,8 +1980,8 @@
         const mode=viewState.prefs.conversion,scale=viewState.prefs.assFontScale;
         if(s.assConversionMode!==mode||s.assFontScale!==scale){disposeAss(s);s.assFailure=null;s.assConversionMode=mode;s.assFontScale=scale;}
         if(s.assFailure||s.assRender)return;
-        const a={track:s.track,mode,scale,dead:false,ready:false,frame:0,time:-1,size:''};s.assRender=a;
-        const valid=()=>s.assRender===a&&!a.dead&&s.track===a.track&&viewState.prefs.conversion===a.mode&&viewState.prefs.assFontScale===a.scale&&assEligible(s);
+        const a={track:s.track,mode,scale,fontRevision:assFontRevision,dead:false,ready:false,frame:0,time:-1,size:''};s.assRender=a;
+        const valid=()=>s.assRender===a&&!a.dead&&s.track===a.track&&a.fontRevision===assFontRevision&&viewState.prefs.conversion===a.mode&&viewState.prefs.assFontScale===a.scale&&assEligible(s);
         const failed=err=>{
             if(!valid())return;
             s.assFailure=(a.stage||assAssetStage)+'：'+String(err?.message||err?.type||err||'ASS 引擎初始化失败');disposeAss(s);log('ASS 原始特效回退：',s.assFailure);updateAssStatus();
@@ -1957,7 +1999,7 @@
             layer.className='qds-ass-overlay';layer.dataset.slot=s.owner?'secondary':'primary';layer.style.cssText='position:absolute;pointer-events:none;z-index:2;overflow:hidden;visibility:hidden;';
             canvas.style.cssText='position:absolute;inset:0;width:100%;height:100%;pointer-events:none;';layer.append(canvas);a.layer=layer;a.canvas=canvas;
             const container=assContainer(s.video);assert(container,'播放器容器不可用');container.append(layer);
-            a.engine=new Octopus({canvas,subContent:content,workerUrl,fallbackFont:fontUrl,fonts:[],renderMode:'wasm-blend',targetFps:24,libassMemoryLimit:64,libassGlyphLimit:32,maxRenderHeight:1080,
+            a.engine=new Octopus({canvas,subContent:content,workerUrl,fallbackFont:fontUrl,fonts:assLocalFonts.map(f=>f.url),renderMode:'wasm-blend',targetFps:24,libassMemoryLimit:64,libassGlyphLimit:32,maxRenderHeight:1080,
                 onReady:()=>queueMicrotask(()=>{if(!valid())return;try{a.ready=true;syncAssFrame(s,a,true);if(!valid())return;clearTimeout(a.timeout);a.track.mode='hidden';a.stage='渲染中';bindAssClock(s,a,failed);layoutLinked(s);updateAssStatus();
                     let last=0;const frame=now=>{if(!valid())return;try{if(now-last>=40){syncAssFrame(s,a);last=now;}if(valid())a.frame=requestAnimationFrame(frame);}catch(e){failed(e);}};a.frame=requestAnimationFrame(frame);
                     if(runtimeState.open&&viewState.menuPage==='external')render();}catch(e){failed(e);}}),onError:err=>queueMicrotask(()=>failed(err))});
@@ -3218,7 +3260,14 @@
         row('外挂编码', select(['auto', 'utf-8', 'gb18030', 'utf-16le', 'utf-16be', 'big5'].map(x => [x, x === 'auto' ? '自动检测' : x]), s.encoding, v => { s.encoding = v; const f = s.local.get(s.selection) || s.cloud.get(s.selection); if (f)
             void external(s, f.name, f.bytes, s.selection, null, false).catch(e => status(s, e.message)); }));
         row('ASS 原始特效',toggleControl('ASS 原始特效',viewState.prefs.assEffects,'主副字幕均支持原始特效与繁简转换；同步模式按上下区域等比缩放，关闭同步保留原始位置。首次开启后加载引擎与 CJK 字体，后续优先使用持久化缓存。',next=>{viewState.prefs.assEffects=next;const root=rootSession(s);root.assFailure=null;root.secondary.assFailure=null;applyStyle(s);render();}));
-        if(viewState.prefs.assEffects){const diagnostic=button('',showAssDiagnostic);diagnostic.dataset.assStatus='true';diagnostic.setAttribute('aria-label','ASS 特效诊断');p.append(diagnostic);}
+        if(viewState.prefs.assEffects){
+            const fontInput=node('input');fontInput.type='file';fontInput.accept='.ttf,.otf';fontInput.multiple=true;fontInput.hidden=true;
+            const fontLabel=node('div','head',`本页本地字体：${localAssFontCount()} 个（不保存、不上传）`);fontLabel.setAttribute('role','status');
+            const choose=button('选择本地 ASS 字体…',()=>fontInput.click()),clear=button('清除本地 ASS 字体',()=>void changeFonts([]),!localAssFontCount());
+            const changeFonts=async files=>{choose.disabled=clear.disabled=true;try{await replaceLocalAssFonts(files);fontLabel.textContent=`本页本地字体：${localAssFontCount()} 个（不保存、不上传）`;}catch(e){fontLabel.textContent='字体加载失败：'+e.message;}finally{choose.disabled=false;clear.disabled=!localAssFontCount();}};
+            fontInput.onchange=()=>{const files=Array.from(fontInput.files||[]);fontInput.value='';if(files.length)void changeFonts(files);};
+            p.append(fontInput,choose,clear,fontLabel);
+            const diagnostic=button('',showAssDiagnostic);diagnostic.dataset.assStatus='true';diagnostic.setAttribute('aria-label','ASS 特效诊断');p.append(diagnostic);}
         p.append(node('div','sep'),button('存储与自动化 ›',()=>navigateSettings('storage')));
     }
     function renderStorage(s,p) {

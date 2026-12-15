@@ -6,7 +6,7 @@ import sys
 import os
 
 ROOT=Path(__file__).resolve().parent
-TESTS=['regression','export_browser','navigation','dual_ass','clock','cloud_restore','scale_browser','edge_browser','prefetch_browser','cache_scope_browser']
+TESTS=['regression','export_browser','navigation','dual_ass','clock','cloud_restore','scale_browser','edge_browser','prefetch_browser','cache_scope_browser','font_browser']
 
 def run(name):
     try:

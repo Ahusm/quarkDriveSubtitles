@@ -8,7 +8,7 @@ import { FONT_OPTIONS, clampPercent, defaults } from '../core/style.mjs';
 import { refreshCues, updateConversion } from '../renderers/native.mjs';
 import { normalizeAssScale } from '../core/conversion.mjs';
 import { cancelAuto, choiceState, closeByUser, ensureDirectorySubtitles, persistChoices } from '../browser/choice-controller.mjs';
-import { assCacheClear, assCacheStats, assEligible, reconcileAss, showAssDiagnostic, updateAssStatus } from '../renderers/ass.mjs';
+import { localAssFontCount, replaceLocalAssFonts, assCacheClear, assCacheStats, assEligible, reconcileAss, showAssDiagnostic, updateAssStatus } from '../renderers/ass.mjs';
 import { DISK_LIMIT, diskClear, diskStats, diskScopes, diskDeleteScope } from '../storage/subtitle-cache.mjs';
 import { MiB } from '../core/transport.mjs';
 import { setDual } from '../browser/session.mjs';
@@ -268,7 +268,14 @@ import { showProgress } from './progress.mjs';
         row('外挂编码', select(['auto', 'utf-8', 'gb18030', 'utf-16le', 'utf-16be', 'big5'].map(x => [x, x === 'auto' ? '自动检测' : x]), s.encoding, v => { s.encoding = v; const f = s.local.get(s.selection) || s.cloud.get(s.selection); if (f)
             void external(s, f.name, f.bytes, s.selection, null, false).catch(e => status(s, e.message)); }));
         row('ASS 原始特效',toggleControl('ASS 原始特效',viewState.prefs.assEffects,'主副字幕均支持原始特效与繁简转换；同步模式按上下区域等比缩放，关闭同步保留原始位置。首次开启后加载引擎与 CJK 字体，后续优先使用持久化缓存。',next=>{viewState.prefs.assEffects=next;const root=rootSession(s);root.assFailure=null;root.secondary.assFailure=null;applyStyle(s);render();}));
-        if(viewState.prefs.assEffects){const diagnostic=button('',showAssDiagnostic);diagnostic.dataset.assStatus='true';diagnostic.setAttribute('aria-label','ASS 特效诊断');p.append(diagnostic);}
+        if(viewState.prefs.assEffects){
+            const fontInput=node('input');fontInput.type='file';fontInput.accept='.ttf,.otf';fontInput.multiple=true;fontInput.hidden=true;
+            const fontLabel=node('div','head',`本页本地字体：${localAssFontCount()} 个（不保存、不上传）`);fontLabel.setAttribute('role','status');
+            const choose=button('选择本地 ASS 字体…',()=>fontInput.click()),clear=button('清除本地 ASS 字体',()=>void changeFonts([]),!localAssFontCount());
+            const changeFonts=async files=>{choose.disabled=clear.disabled=true;try{await replaceLocalAssFonts(files);fontLabel.textContent=`本页本地字体：${localAssFontCount()} 个（不保存、不上传）`;}catch(e){fontLabel.textContent='字体加载失败：'+e.message;}finally{choose.disabled=false;clear.disabled=!localAssFontCount();}};
+            fontInput.onchange=()=>{const files=Array.from(fontInput.files||[]);fontInput.value='';if(files.length)void changeFonts(files);};
+            p.append(fontInput,choose,clear,fontLabel);
+            const diagnostic=button('',showAssDiagnostic);diagnostic.dataset.assStatus='true';diagnostic.setAttribute('aria-label','ASS 特效诊断');p.append(diagnostic);}
         p.append(node('div','sep'),button('存储与自动化 ›',()=>navigateSettings('storage')));
     }
     function renderStorage(s,p) {

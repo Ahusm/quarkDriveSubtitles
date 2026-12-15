@@ -1,3 +1,4 @@
+import { assFontTable, validateAssFontFiles } from '../core/ass-fonts.mjs';
 import { MiB, assert, cancelled, log } from '../core/transport.mjs';
 import { createIdbConnection, idbReq, runIdbTransaction } from '../storage/idb.mjs';
 import { active, rootSession, selectedSlot } from '../browser/session-utils.mjs';
@@ -128,7 +129,26 @@ import { convertAssDocument, scaleAssDocument } from '../core/conversion.mjs';
         })().catch(e=>{if(assAssetsPromise===pending)assAssetsPromise=null;throw e;}).finally(()=>{if(assAssetsAbort===ac)assAssetsAbort=null;});
         assAssetsPromise=pending;return pending;
     }
-    function releaseAssAssets(){const pending=assAssetsPromise;assAssetsPromise=null;assAssetsAbort?.abort();assAssetsAbort=null;pending?.then(x=>{for(const url of x.urls)URL.revokeObjectURL(url);},()=>{});}
+    let assLocalFonts=[],assFontEpoch=0,assFontRevision=0;
+    function localAssFontCount(){return assLocalFonts.length;}
+    async function replaceLocalAssFonts(files){
+        const epoch=++assFontEpoch;validateAssFontFiles(files);
+        const next=[];
+        try{
+            for(const file of files){
+                const bytes=new Uint8Array(await file.arrayBuffer());
+                if(epoch!==assFontEpoch)throw cancelled();
+                assFontTable(bytes);
+                next.push({url:URL.createObjectURL(new Blob([bytes],{type:'application/octet-stream'}))});
+            }
+            if(epoch!==assFontEpoch)throw cancelled();
+        }catch(e){for(const f of next)URL.revokeObjectURL(f.url);throw e;}
+        const old=assLocalFonts;assLocalFonts=next;assFontRevision++;
+        const root=runtimeState.session;
+        if(root){for(const slot of [root,root.secondary]){disposeAss(slot);slot.assFailure=null;}reconcileAss(root);}
+        for(const f of old)URL.revokeObjectURL(f.url);
+    }
+    function releaseAssAssets(){assFontEpoch++;assFontRevision++;for(const f of assLocalFonts)URL.revokeObjectURL(f.url);assLocalFonts=[];const pending=assAssetsPromise;assAssetsPromise=null;assAssetsAbort?.abort();assAssetsAbort=null;pending?.then(x=>{for(const url of x.urls)URL.revokeObjectURL(url);},()=>{});}
     function assBlockReason(s){
         if(!s||!active(s))return '无活动视频';
         if(!viewState.prefs.assEffects)return '特效开关已关闭';
@@ -259,8 +279,8 @@ import { convertAssDocument, scaleAssDocument } from '../core/conversion.mjs';
         const mode=viewState.prefs.conversion,scale=viewState.prefs.assFontScale;
         if(s.assConversionMode!==mode||s.assFontScale!==scale){disposeAss(s);s.assFailure=null;s.assConversionMode=mode;s.assFontScale=scale;}
         if(s.assFailure||s.assRender)return;
-        const a={track:s.track,mode,scale,dead:false,ready:false,frame:0,time:-1,size:''};s.assRender=a;
-        const valid=()=>s.assRender===a&&!a.dead&&s.track===a.track&&viewState.prefs.conversion===a.mode&&viewState.prefs.assFontScale===a.scale&&assEligible(s);
+        const a={track:s.track,mode,scale,fontRevision:assFontRevision,dead:false,ready:false,frame:0,time:-1,size:''};s.assRender=a;
+        const valid=()=>s.assRender===a&&!a.dead&&s.track===a.track&&a.fontRevision===assFontRevision&&viewState.prefs.conversion===a.mode&&viewState.prefs.assFontScale===a.scale&&assEligible(s);
         const failed=err=>{
             if(!valid())return;
             s.assFailure=(a.stage||assAssetStage)+'：'+String(err?.message||err?.type||err||'ASS 引擎初始化失败');disposeAss(s);log('ASS 原始特效回退：',s.assFailure);updateAssStatus();
@@ -278,11 +298,11 @@ import { convertAssDocument, scaleAssDocument } from '../core/conversion.mjs';
             layer.className='qds-ass-overlay';layer.dataset.slot=s.owner?'secondary':'primary';layer.style.cssText='position:absolute;pointer-events:none;z-index:2;overflow:hidden;visibility:hidden;';
             canvas.style.cssText='position:absolute;inset:0;width:100%;height:100%;pointer-events:none;';layer.append(canvas);a.layer=layer;a.canvas=canvas;
             const container=assContainer(s.video);assert(container,'播放器容器不可用');container.append(layer);
-            a.engine=new Octopus({canvas,subContent:content,workerUrl,fallbackFont:fontUrl,fonts:[],renderMode:'wasm-blend',targetFps:24,libassMemoryLimit:64,libassGlyphLimit:32,maxRenderHeight:1080,
+            a.engine=new Octopus({canvas,subContent:content,workerUrl,fallbackFont:fontUrl,fonts:assLocalFonts.map(f=>f.url),renderMode:'wasm-blend',targetFps:24,libassMemoryLimit:64,libassGlyphLimit:32,maxRenderHeight:1080,
                 onReady:()=>queueMicrotask(()=>{if(!valid())return;try{a.ready=true;syncAssFrame(s,a,true);if(!valid())return;clearTimeout(a.timeout);a.track.mode='hidden';a.stage='渲染中';bindAssClock(s,a,failed);layoutLinked(s);updateAssStatus();
                     let last=0;const frame=now=>{if(!valid())return;try{if(now-last>=40){syncAssFrame(s,a);last=now;}if(valid())a.frame=requestAnimationFrame(frame);}catch(e){failed(e);}};a.frame=requestAnimationFrame(frame);
                     if(runtimeState.open&&viewState.menuPage==='external')render();}catch(e){failed(e);}}),onError:err=>queueMicrotask(()=>failed(err))});
         }).catch(failed);
     }
 
-export { disposeAss, updateAssStatus, syncAssFrame, reconcileAss, showAssDiagnostic, assCacheStats, assCacheClear, assEligible, releaseAssAssets };
+export { localAssFontCount, replaceLocalAssFonts, disposeAss, updateAssStatus, syncAssFrame, reconcileAss, showAssDiagnostic, assCacheStats, assCacheClear, assEligible, releaseAssAssets };
