@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         夸克网盘网页字幕增强
 // @namespace    local.quark.drive.subtitles
-// @version      0.5.0-beta.2
+// @version      0.5.0-beta.3
 // @description  原播放器内嵌 tx3g 字幕、外挂字幕、网盘字幕选择、同目录匹配、双字幕、高级样式、SRT 导出、ASS 原始特效及轨道缓存状态
 // @match        https://pan.quark.cn/*
 // @grant        GM_xmlhttpRequest
@@ -280,60 +280,19 @@
     // Versioned disk cache: no playback URL, credentials or translated cues stored.
     const DISK_NAME = 'qds-embedded-cache-v1', DISK_LIMIT = 128 * MiB, DISK_TTL = 30 * 86400000;
     let diskEpoch = 0, diskRevision = 0;
-    // Bounded deletion journal in the same transaction as the data. A slow
-    // writer older than the retained history is rejected conservatively.
-    const DISK_FENCE = '!deletion-generation', FENCE_LIMIT=256;
+    // Persistent generation guards global clear against stale writers in other tabs.
+    // Accept the previous scoped-journal format without migrating cached samples.
+    const DISK_FENCE = '!deletion-generation';
     async function diskFenceState(data) {
         const record=await idbReq(data.get(DISK_FENCE));
-        if(Number.isSafeInteger(record))return {seq:record,floor:record,changes:[]};
-        return record&&Number.isSafeInteger(record.seq)&&Number.isSafeInteger(record.floor)&&Array.isArray(record.changes)?record:{seq:0,floor:0,changes:[]};
+        if(Number.isSafeInteger(record)&&record>=0)return record;
+        return Number.isSafeInteger(record?.seq)&&record.seq>=0?record.seq:0;
     }
     async function diskFence() {
-        return diskRun('readonly', async data => (await diskFenceState(data)).seq);
+        return diskRun('readonly', diskFenceState);
     }
-    function scopeMatches(key, asset, track) {
-        return key.startsWith(asset + ':') && (track == null || key.startsWith(`${asset}:track:${track}:`));
-    }
-    async function diskWriteAllowed(data,key,fence) {
-        if(fence===undefined)return true;
-        const state=await diskFenceState(data);
-        return Number.isSafeInteger(fence)&&fence>=state.floor&&fence<=state.seq&&!state.changes.some(c=>c.seq>fence&&scopeMatches(key,c.asset,c.track));
-    }
-    async function diskScopes() {
-        return diskRun('readonly', async (data, cat) => {
-            const assets = new Map(), now = Date.now();
-            for (const e of await idbReq(cat.getAll())) {
-                const match = /^([a-f0-9]{64}):(?:moov|track:(\d+):window:\d+)$/.exec(e.key);
-                if (!match || now-e.at>DISK_TTL) continue;
-                const asset=match[1], id=match[2] == null ? null : Number(match[2]);
-                if (!assets.has(asset)) assets.set(asset,{asset,bytes:0,tracks:new Map()});
-                const entry=assets.get(asset);entry.bytes+=e.bytes;
-                if (id!==null) {const t=entry.tracks.get(id)||{id,bytes:0,windows:0};t.bytes+=e.bytes;t.windows++;entry.tracks.set(id,t);}
-            }
-            return [...assets.values()].map(e=>({...e,tracks:[...e.tracks.values()]}));
-        });
-    }
-    async function diskDeleteScope(asset, track=null) {
-        if (!/^[a-f0-9]{64}$/.test(asset) || (track!==null && (!Number.isSafeInteger(track)||track<0))) return false;
-        return diskDeleteMatching(asset,track);
-    }
-    async function diskDeleteMatching(asset=null,track=null) {
-        if(asset===null)diskEpoch++;
-        const result=await diskRun('readwrite', async (data,cat)=>{
-            const state=await diskFenceState(data);state.seq++;
-            if(asset===null){data.clear();cat.clear();state.floor=state.seq;state.changes=[];}
-            else {
-                const prefix=track===null?asset+':':`${asset}:track:${track}:`;
-                const range=IDBKeyRange.bound(prefix,prefix+'\uffff');
-                for(const e of await idbReq(cat.getAll(range)))if(scopeMatches(e.key,asset,track)){data.delete(e.key);cat.delete(e.key);}
-                state.changes.push({seq:state.seq,asset,track});
-                while(state.changes.length>FENCE_LIMIT)state.floor=state.changes.shift().seq;
-            }
-            data.put(state,DISK_FENCE);
-            return true;
-        });
-        if(result)diskRevision++;
-        return result;
+    async function diskWriteAllowed(data,fence) {
+        return fence===undefined || (Number.isSafeInteger(fence)&&fence===(await diskFenceState(data)));
     }
     const openSubtitleDb = createIdbConnection(DISK_NAME, db => {
         db.createObjectStore('data'); db.createObjectStore('catalog', {keyPath:'key'});
@@ -366,7 +325,7 @@
         const result = await diskRun('readwrite', async (data, cat) => {
             if (epoch !== diskEpoch)
                 return false;
-            if (!await diskWriteAllowed(data,key,fence)) return false;
+            if (!await diskWriteAllowed(data,fence)) return false;
             const entries = await idbReq(cat.getAll());
             if (epoch !== diskEpoch)
                 return false;
@@ -413,7 +372,7 @@
         if(result)diskRevision++;
         return result;
     }
-    async function diskDrop(key, fence = undefined) { const result=await diskRun('readwrite', async (data, cat) => { if(!await diskWriteAllowed(data,key,fence))return false; data.delete(key); cat.delete(key); return true; }); if(result)diskRevision++; return result; }
+    async function diskDrop(key, fence = undefined) { const result=await diskRun('readwrite', async (data, cat) => { if(!await diskWriteAllowed(data,fence))return false; data.delete(key); cat.delete(key); return true; }); if(result)diskRevision++; return result; }
     async function diskStats() { return diskRun('readwrite', async (data, cat) => { let bytes = 0, count = 0; const assets = new Set(); for (const e of await idbReq(cat.getAll())) {
         if (Date.now() - e.at > DISK_TTL) {
             data.delete(e.key);
@@ -424,7 +383,16 @@
         count++;
         assets.add(e.key.split(':')[0]);
     } return { bytes, count, assets: assets.size }; }); }
-    async function diskClear() { return diskDeleteMatching(); }
+    async function diskClear() {
+        diskEpoch++;
+        const result=await diskRun('readwrite',async(data,cat)=>{
+            const generation=await diskFenceState(data);
+            data.clear();cat.clear();data.put(generation+1,DISK_FENCE);
+            return true;
+        });
+        if(result)diskRevision++;
+        return result;
+    }
     // Read only this validated media version, without touching LRU timestamps.
     // Validate the actual stored samples against their timeline window; old
     // caches need no migration and missing/corrupt records never count as hits.
@@ -1634,7 +1602,7 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
     // Module: test-api.mjs
     // Node test harness imports the exact shipped implementation, not a copy.
     if (typeof module === 'object' && module.exports) {
-        module.exports = { externalCacheStats, planExternalCache, clearUnusedExternal, ttmlTime, parseTtml, assScaleFor, assFontTable, validateAssFontFiles, assFontNames, assDeclaredFonts, assFontReport, coverageKeys, coverageLabel, trackCoverage, preloadWindows, createRangeScheduler, diskFence, diskScopes, diskDeleteScope, diskCoverage, registerTimeline, timelineWindow, scaleAssDocument, normalizeAssScale, convertAssDocument, exportRanges, collectSrt, collectTrackSamples, srtTime, srtBlock, exportFilename, normalizeStyle, readStyle, captionShadow, captionCss, measureFont, directorySubtitles, listSubtitleFolder, autoMatches, automaticAllowed, readChoices, saveChoice, matchPreference, trackIdentity, validChoice, diskOpen, diskGet, diskPut, diskDrop, diskStats, diskClear, assetKey, windowKey, windowEntries, mergeWindow, convertChinese, cueText, trackDescription, request, readRange, readMoov, parseMetadata, compactMoov, packMoov, unpackMoov, storeMoov, indexTrack, extract, decode, decodeFile, parseExternal, pool, ranges, matching, listFolder, cloudFile };
+        module.exports = { externalCacheStats, planExternalCache, clearUnusedExternal, ttmlTime, parseTtml, assScaleFor, assFontTable, validateAssFontFiles, assFontNames, assDeclaredFonts, assFontReport, coverageKeys, coverageLabel, trackCoverage, preloadWindows, createRangeScheduler, diskFence, diskCoverage, registerTimeline, timelineWindow, scaleAssDocument, normalizeAssScale, convertAssDocument, exportRanges, collectSrt, collectTrackSamples, srtTime, srtBlock, exportFilename, normalizeStyle, readStyle, captionShadow, captionCss, measureFont, directorySubtitles, listSubtitleFolder, autoMatches, automaticAllowed, readChoices, saveChoice, matchPreference, trackIdentity, validChoice, diskOpen, diskGet, diskPut, diskDrop, diskStats, diskClear, assetKey, windowKey, windowEntries, mergeWindow, convertChinese, cueText, trackDescription, request, readRange, readMoov, parseMetadata, compactMoov, packMoov, unpackMoov, storeMoov, indexTrack, extract, decode, decodeFile, parseExternal, pool, ranges, matching, listFolder, cloudFile };
         return;
     }
     // Module: browser/bootstrap.mjs
@@ -2349,7 +2317,7 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
                     }
                     ensure(s);
                     status(s, s.meta.tracks.length ? `检测到 ${s.meta.tracks.length} 条内嵌字幕${s.diskHit ? '（缓存）' : ''}` : '未找到内嵌字幕');
-                    if (['export','cache','cacheManage'].includes(viewState.menuPage)) render();
+                    if (['export','cache'].includes(viewState.menuPage)) render();
                     return s.meta;
                 }
                 finally {
@@ -2358,7 +2326,7 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
             })().catch(e => { s.metaPromise = null; if (active(s)) {
                 s.metaError = e.message;
                 status(s, `内嵌字幕检测失败：${e.message}（可手动重试）`);
-                if(['export','cache','cacheManage'].includes(viewState.menuPage))render();
+                if(['export','cache'].includes(viewState.menuPage))render();
             } throw e; });
         }
         return s.metaPromise;
@@ -3077,7 +3045,7 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
     } sub.classList.remove('visible'); sub.classList.add('leaving'); runtimeState.subHideTimer = setTimeout(() => finishSubHide(sub), menuMotionMs + 20); }
     // Settings and flyouts share one dismissal policy. Editor pages are only
     // special for rendering (status updates must not replace active controls).
-    function isSettingsPage() { return ['settings','advanced','export','tools','storage','cache','cacheManage'].includes(viewState.menuPage); }
+    function isSettingsPage() { return ['settings','advanced','export','tools','storage','cache'].includes(viewState.menuPage); }
     function cancelHoverClose(){clearTimeout(runtimeState.closeTimer);runtimeState.closeTimer=0;}
     const editingRangeNumber=()=>!!runtimeState.host?.shadowRoot?.activeElement?.matches?.("input[data-range-number]:not([hidden])");
     function scheduleHoverClose() {
@@ -3186,7 +3154,7 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
     // Only scan when a track menu is visible. Reuse the disk snapshot across
     // redraws; periodically recheck TTL/other tabs, or sooner after local writes.
     function updateTrackCache(root,force=false) {
-        if(!runtimeState.open||!active(root)||!root.meta||!['embedded','export','cache','cacheManage'].includes(viewState.menuPage))return;
+        if(!runtimeState.open||!active(root)||!root.meta||!['embedded','export','cache'].includes(viewState.menuPage))return;
         const state=coverageView(root),now=Date.now();
         if(state.epoch!==diskEpoch||state.asset!==root.diskAsset){state.counts.clear();state.disk=null;state.diskAt=0;state.epoch=diskEpoch;state.asset=root.diskAsset;}
         if(force||now-state.at>=1000){
@@ -3198,11 +3166,11 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
         if(state.pending||now-state.diskAt<3000||(state.revision===diskRevision&&now-state.diskAt<30000))return;
         state.pending=true;state.diskAt=now;
         const revision=diskRevision,epoch=diskEpoch,asset=root.diskAsset;
-        void diskCoverage(asset,state.indexes,()=>active(root)&&runtimeState.open&&['embedded','export','cache','cacheManage'].includes(viewState.menuPage)).then(result=>{
+        void diskCoverage(asset,state.indexes,()=>active(root)&&runtimeState.open&&['embedded','export','cache'].includes(viewState.menuPage)).then(result=>{
             if(!active(root)||epoch!==diskEpoch||asset!==root.diskAsset){state.diskAt=0;return;}
             if(revision!==diskRevision)return;
             state.disk=result;state.revision=revision;
-            if(runtimeState.open&&['embedded','export','cache','cacheManage'].includes(viewState.menuPage))paintTrackCoverage(root,state);
+            if(runtimeState.open&&['embedded','export','cache'].includes(viewState.menuPage))paintTrackCoverage(root,state);
         }).catch(()=>{state.disk=null;}).finally(()=>{state.pending=false;});
     }
     // Module: ui/track-jobs.mjs
@@ -3274,9 +3242,6 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
     [hidden]{display:none!important}
     .group-label{padding:8px 10px 2px;font-size:12px;color:#a6a6a6}
     .group-label:not(:first-child){margin-top:3px}
-    .cache-management .settings{min-height:38px}
-    .cache-management .cache-row[data-level=track]{padding-left:20px}
-    .cache-management .cache-row[data-level=asset]{border-top:1px solid #ffffff16;font-weight:600}
     .settings input[type=color]{width:34px;height:28px;background:none;border:0}
     .seg{display:flex;background:#222;border-radius:7px;padding:2px}
     .seg button,.smallbtn{background:transparent;border:0;padding:6px 9px;border-radius:5px}
@@ -3292,8 +3257,6 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
     .setting-head [data-export-cancel]:disabled{opacity:.35;cursor:default}
     .settings.cache-row{gap:8px}
     .cache-row>span{flex:none;white-space:nowrap}
-    .cache-management .cache-row>span{flex:1;min-width:0;white-space:normal;overflow-wrap:anywhere}
-    .cache-management .cache-row>button{flex:none;width:auto}
     .cache-controls{display:flex;align-items:center;justify-content:flex-end;gap:8px;min-width:0}
     .memory-switch{position:relative;flex:none;width:44px;height:22px;padding:0;border:1px solid transparent;border-radius:100px;background:#52565e;transition:background-color .15s ease}
     .memory-switch::after{content:"";position:absolute;top:1px;left:1px;width:18px;height:18px;border-radius:50%;background:#fff;transition:transform .15s ease}
@@ -3537,39 +3500,9 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
             cancelAuto(rootSession(s)); applyStyle(s); });
         row('自动匹配外挂字幕', autoMode);
         const imported=importedExternalStats(s),clearImported=button(`清理未使用外挂字幕 · ${imported.count} 个 / ${formatCacheSize(imported.bytes)}`,()=>{if(confirm('清理当前会话未使用的本地及网盘字幕？本地文件需要重新导入，正在使用的主副字幕保留。')){clearUnusedImported(s);render();}});if(imported.count)p.append(clearImported);
-    }
-    function renderCacheManage(root,p) {
-        const head=node('div','setting-head');head.append(button('‹ 缓存管理',()=>navigateSettings('tools')));p.append(head);
-        p.append(node('div','group-label','按视频或轨道删除持久化缓存'),node('div','head','当前视频可按字幕名称删除；其他视频按媒体版本编号区分，打开对应视频即可确认。删除不会清除正在播放的字幕。'));
-        const list=node('div','cache-management');p.append(list);
-        const refresh=async()=>{
-            const scopes=await diskScopes();if(!list.isConnected)return;
-            list.replaceChildren();
-            if(!scopes){list.append(node('div','settings','本地缓存不可用'));fitPanel();return;}
-            if(!scopes.length){list.append(node('div','settings','暂无持久化字幕缓存'));fitPanel();return;}
-            const remove=async(asset,id)=>{
-                if(!confirm('删除此范围的持久化缓存？已加载的字幕不受影响。'))return;
-                for(const b of list.querySelectorAll('button'))b.disabled=true;
-                if(!await diskDeleteScope(asset,id)){list.append(node('div','settings','删除失败'));for(const b of list.querySelectorAll('button'))b.disabled=false;return;}
-                await refresh();await refreshTotal();
-            };
-            scopes.sort((a,b)=>Number(b.asset===root.diskAsset)-Number(a.asset===root.diskAsset)||b.bytes-a.bytes);
-            for(const e of scopes){
-                const current=e.asset===root.diskAsset;
-                const name=current?'当前视频'+(root.fileInfo?.file_name?' · '+root.fileInfo.file_name:''):`其他视频 · ${e.asset.slice(0,12)}`;
-                const section=node('div','settings cache-row');section.title=e.asset;section.dataset.level='asset';
-                const del=button(`${formatCacheSize(e.bytes)} · 删除视频`,()=>void remove(e.asset,null));del.setAttribute('aria-label','删除'+name+'全部缓存');del.dataset.cacheDeleteAsset=e.asset;section.append(node('span','',name),del);list.append(section);
-                for(const t of e.tracks){
-                    const track=current&&root.meta?.tracks.find(x=>x.id===t.id);
-                    const row=node('div','settings cache-row'),label=node('span','',track?title(track):`轨道 ${t.id}`);if(embeddedCodecSupported(track?.codec))label.append(document.createElement('br'),trackCacheBadge(t.id));row.dataset.level='track';const delTrack=button(`${formatCacheSize(t.bytes)} · 删除轨道`,()=>void remove(e.asset,t.id));delTrack.setAttribute('aria-label',`删除${name} ${track?title(track):'轨道 '+t.id}缓存`);delTrack.dataset.cacheDeleteTrack=String(t.id);delTrack.dataset.cacheAsset=e.asset;row.append(label,delTrack);
-                    row.title=`${t.windows} 个已存储窗口（不代表完整覆盖率）`;list.append(row);
-                }
-            }
-            updateTrackCache(root,true);fitPanel();
-        };
         p.append(node('div','sep'),node('div','group-label','全部缓存'));
-        const refreshTotal=appendCacheRow(p,{
-            label:'字幕缓存',read:diskStats,clear:async()=>{const ok=await diskClear();if(ok)await refresh();return ok;},
+        appendCacheRow(p,{
+            label:'字幕缓存',read:diskStats,clear:diskClear,
             prompt:'清空本地内嵌字幕缓存？当前已显示字幕不受影响。',
             detail:x=>`已用 ${formatCacheSize(x.bytes)} / ${DISK_LIMIT / MiB} MiB · ${x.assets} 个媒体版本`,
             unavailable:'本地字幕缓存不可用'
@@ -3580,7 +3513,6 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
             detail:x=>`${x.count}/4 个资源 · 90 天有效 · 与字幕缓存独立`,
             unavailable:'引擎缓存不可用，将使用网络加载'
         });
-        void refresh();
     }
     const formatCacheSize=bytes=>bytes===0?'0 B':bytes<1024?`${bytes} B`:bytes<MiB?`${(bytes/1024).toFixed(1)} KiB`:`${(bytes/MiB).toFixed(1)} MiB`;
     function appendCacheRow(parent,{label,read,clear,prompt,detail,unavailable}) {
@@ -3643,7 +3575,6 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
         const header=node('div','setting-head');header.append(button('‹ 字幕工具',()=>navigateSettings('main')));p.append(header);
         const exportEntry=button(exportEntryLabel(root.exportJob), () => { navigateSettings('export'); if(!root.meta&&!root.metaPromise)void metadata(root).catch(()=>{}); });exportEntry.dataset.exportEntry='true';p.append(exportEntry);
         const cacheEntry=button(cacheEntryLabel(root.exportJob),()=>{navigateSettings('cache');if(!root.meta&&!root.metaPromise)void metadata(root).catch(()=>{});});cacheEntry.dataset.cacheEntry='true';p.append(cacheEntry);
-        p.append(button('按视频及轨道管理缓存 ›',()=>{navigateSettings('cacheManage');if(!root.meta&&!root.metaPromise)void metadata(root).then(()=>{if(active(root)&&viewState.menuPage==='cacheManage')render();}).catch(()=>{});}));
     }
     function renderExport(root,p) {
         const head=node('div','setting-head'), back=button('‹ 导出字幕',()=>navigateSettings('tools'));
@@ -3762,8 +3693,6 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
             renderAdvanced(s,p);
         else if (viewState.menuPage === 'storage')
             renderStorage(s,p);
-        else if (viewState.menuPage === 'cacheManage')
-            renderCacheManage(root,p);
         else if (viewState.menuPage === 'tools')
             renderTools(root,p);
         else if (viewState.menuPage === 'cache')

@@ -70,7 +70,7 @@ import { browse } from '../browser/external.mjs';
     } sub.classList.remove('visible'); sub.classList.add('leaving'); runtimeState.subHideTimer = setTimeout(() => finishSubHide(sub), menuMotionMs + 20); }
     // Settings and flyouts share one dismissal policy. Editor pages are only
     // special for rendering (status updates must not replace active controls).
-    function isSettingsPage() { return ['settings','advanced','export','tools','storage','cache','cacheManage'].includes(viewState.menuPage); }
+    function isSettingsPage() { return ['settings','advanced','export','tools','storage','cache'].includes(viewState.menuPage); }
     function cancelHoverClose(){clearTimeout(runtimeState.closeTimer);runtimeState.closeTimer=0;}
     const editingRangeNumber=()=>!!runtimeState.host?.shadowRoot?.activeElement?.matches?.("input[data-range-number]:not([hidden])");
     function scheduleHoverClose() {

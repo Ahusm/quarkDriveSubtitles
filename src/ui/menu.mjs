@@ -1,5 +1,5 @@
 import { embeddedCodecSupported } from '../core/identity.mjs';
-import { trackCacheBadge, trackCacheRow, updateTrackCache } from './track-cache.mjs';
+import { trackCacheRow, updateTrackCache } from './track-cache.mjs';
 import { HOST_ID, runtimeState } from '../browser/runtime.mjs';
 import { closeDialog, fitPanel, hideSub, isSettingsPage, navigateSettings, openCloud, scheduleHoverClose, cancelHoverClose, setOpen } from './geometry.mjs';
 import { applyStyle, button, node, viewState } from './style.mjs';
@@ -10,7 +10,7 @@ import { refreshCues, updateConversion } from '../renderers/native.mjs';
 import { normalizeAssScale } from '../core/conversion.mjs';
 import { cancelAuto, choiceState, closeByUser, ensureDirectorySubtitles, persistChoices } from '../browser/choice-controller.mjs';
 import { localAssFontCount, replaceLocalAssFonts, assCacheClear, assCacheStats, assEligible, reconcileAss, showAssDiagnostic, updateAssStatus } from '../renderers/ass.mjs';
-import { DISK_LIMIT, diskClear, diskStats, diskScopes, diskDeleteScope } from '../storage/subtitle-cache.mjs';
+import { DISK_LIMIT, diskClear, diskStats } from '../storage/subtitle-cache.mjs';
 import { MiB } from '../core/transport.mjs';
 import { setDual } from '../browser/session.mjs';
 import { embedded, metadata, retryWindow } from '../browser/embedded.mjs';
@@ -68,9 +68,6 @@ import { showProgress } from './progress.mjs';
     [hidden]{display:none!important}
     .group-label{padding:8px 10px 2px;font-size:12px;color:#a6a6a6}
     .group-label:not(:first-child){margin-top:3px}
-    .cache-management .settings{min-height:38px}
-    .cache-management .cache-row[data-level=track]{padding-left:20px}
-    .cache-management .cache-row[data-level=asset]{border-top:1px solid #ffffff16;font-weight:600}
     .settings input[type=color]{width:34px;height:28px;background:none;border:0}
     .seg{display:flex;background:#222;border-radius:7px;padding:2px}
     .seg button,.smallbtn{background:transparent;border:0;padding:6px 9px;border-radius:5px}
@@ -86,8 +83,6 @@ import { showProgress } from './progress.mjs';
     .setting-head [data-export-cancel]:disabled{opacity:.35;cursor:default}
     .settings.cache-row{gap:8px}
     .cache-row>span{flex:none;white-space:nowrap}
-    .cache-management .cache-row>span{flex:1;min-width:0;white-space:normal;overflow-wrap:anywhere}
-    .cache-management .cache-row>button{flex:none;width:auto}
     .cache-controls{display:flex;align-items:center;justify-content:flex-end;gap:8px;min-width:0}
     .memory-switch{position:relative;flex:none;width:44px;height:22px;padding:0;border:1px solid transparent;border-radius:100px;background:#52565e;transition:background-color .15s ease}
     .memory-switch::after{content:"";position:absolute;top:1px;left:1px;width:18px;height:18px;border-radius:50%;background:#fff;transition:transform .15s ease}
@@ -331,39 +326,9 @@ import { showProgress } from './progress.mjs';
             cancelAuto(rootSession(s)); applyStyle(s); });
         row('自动匹配外挂字幕', autoMode);
         const imported=importedExternalStats(s),clearImported=button(`清理未使用外挂字幕 · ${imported.count} 个 / ${formatCacheSize(imported.bytes)}`,()=>{if(confirm('清理当前会话未使用的本地及网盘字幕？本地文件需要重新导入，正在使用的主副字幕保留。')){clearUnusedImported(s);render();}});if(imported.count)p.append(clearImported);
-    }
-    function renderCacheManage(root,p) {
-        const head=node('div','setting-head');head.append(button('‹ 缓存管理',()=>navigateSettings('tools')));p.append(head);
-        p.append(node('div','group-label','按视频或轨道删除持久化缓存'),node('div','head','当前视频可按字幕名称删除；其他视频按媒体版本编号区分，打开对应视频即可确认。删除不会清除正在播放的字幕。'));
-        const list=node('div','cache-management');p.append(list);
-        const refresh=async()=>{
-            const scopes=await diskScopes();if(!list.isConnected)return;
-            list.replaceChildren();
-            if(!scopes){list.append(node('div','settings','本地缓存不可用'));fitPanel();return;}
-            if(!scopes.length){list.append(node('div','settings','暂无持久化字幕缓存'));fitPanel();return;}
-            const remove=async(asset,id)=>{
-                if(!confirm('删除此范围的持久化缓存？已加载的字幕不受影响。'))return;
-                for(const b of list.querySelectorAll('button'))b.disabled=true;
-                if(!await diskDeleteScope(asset,id)){list.append(node('div','settings','删除失败'));for(const b of list.querySelectorAll('button'))b.disabled=false;return;}
-                await refresh();await refreshTotal();
-            };
-            scopes.sort((a,b)=>Number(b.asset===root.diskAsset)-Number(a.asset===root.diskAsset)||b.bytes-a.bytes);
-            for(const e of scopes){
-                const current=e.asset===root.diskAsset;
-                const name=current?'当前视频'+(root.fileInfo?.file_name?' · '+root.fileInfo.file_name:''):`其他视频 · ${e.asset.slice(0,12)}`;
-                const section=node('div','settings cache-row');section.title=e.asset;section.dataset.level='asset';
-                const del=button(`${formatCacheSize(e.bytes)} · 删除视频`,()=>void remove(e.asset,null));del.setAttribute('aria-label','删除'+name+'全部缓存');del.dataset.cacheDeleteAsset=e.asset;section.append(node('span','',name),del);list.append(section);
-                for(const t of e.tracks){
-                    const track=current&&root.meta?.tracks.find(x=>x.id===t.id);
-                    const row=node('div','settings cache-row'),label=node('span','',track?title(track):`轨道 ${t.id}`);if(embeddedCodecSupported(track?.codec))label.append(document.createElement('br'),trackCacheBadge(t.id));row.dataset.level='track';const delTrack=button(`${formatCacheSize(t.bytes)} · 删除轨道`,()=>void remove(e.asset,t.id));delTrack.setAttribute('aria-label',`删除${name} ${track?title(track):'轨道 '+t.id}缓存`);delTrack.dataset.cacheDeleteTrack=String(t.id);delTrack.dataset.cacheAsset=e.asset;row.append(label,delTrack);
-                    row.title=`${t.windows} 个已存储窗口（不代表完整覆盖率）`;list.append(row);
-                }
-            }
-            updateTrackCache(root,true);fitPanel();
-        };
         p.append(node('div','sep'),node('div','group-label','全部缓存'));
-        const refreshTotal=appendCacheRow(p,{
-            label:'字幕缓存',read:diskStats,clear:async()=>{const ok=await diskClear();if(ok)await refresh();return ok;},
+        appendCacheRow(p,{
+            label:'字幕缓存',read:diskStats,clear:diskClear,
             prompt:'清空本地内嵌字幕缓存？当前已显示字幕不受影响。',
             detail:x=>`已用 ${formatCacheSize(x.bytes)} / ${DISK_LIMIT / MiB} MiB · ${x.assets} 个媒体版本`,
             unavailable:'本地字幕缓存不可用'
@@ -374,7 +339,6 @@ import { showProgress } from './progress.mjs';
             detail:x=>`${x.count}/4 个资源 · 90 天有效 · 与字幕缓存独立`,
             unavailable:'引擎缓存不可用，将使用网络加载'
         });
-        void refresh();
     }
     const formatCacheSize=bytes=>bytes===0?'0 B':bytes<1024?`${bytes} B`:bytes<MiB?`${(bytes/1024).toFixed(1)} KiB`:`${(bytes/MiB).toFixed(1)} MiB`;
     function appendCacheRow(parent,{label,read,clear,prompt,detail,unavailable}) {
@@ -437,7 +401,6 @@ import { showProgress } from './progress.mjs';
         const header=node('div','setting-head');header.append(button('‹ 字幕工具',()=>navigateSettings('main')));p.append(header);
         const exportEntry=button(exportEntryLabel(root.exportJob), () => { navigateSettings('export'); if(!root.meta&&!root.metaPromise)void metadata(root).catch(()=>{}); });exportEntry.dataset.exportEntry='true';p.append(exportEntry);
         const cacheEntry=button(cacheEntryLabel(root.exportJob),()=>{navigateSettings('cache');if(!root.meta&&!root.metaPromise)void metadata(root).catch(()=>{});});cacheEntry.dataset.cacheEntry='true';p.append(cacheEntry);
-        p.append(button('按视频及轨道管理缓存 ›',()=>{navigateSettings('cacheManage');if(!root.meta&&!root.metaPromise)void metadata(root).then(()=>{if(active(root)&&viewState.menuPage==='cacheManage')render();}).catch(()=>{});}));
     }
     function renderExport(root,p) {
         const head=node('div','setting-head'), back=button('‹ 导出字幕',()=>navigateSettings('tools'));
@@ -556,8 +519,6 @@ import { showProgress } from './progress.mjs';
             renderAdvanced(s,p);
         else if (viewState.menuPage === 'storage')
             renderStorage(s,p);
-        else if (viewState.menuPage === 'cacheManage')
-            renderCacheManage(root,p);
         else if (viewState.menuPage === 'tools')
             renderTools(root,p);
         else if (viewState.menuPage === 'cache')

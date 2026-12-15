@@ -72,7 +72,7 @@ import { extract } from '../services/extraction.mjs';
                     }
                     ensure(s);
                     status(s, s.meta.tracks.length ? `检测到 ${s.meta.tracks.length} 条内嵌字幕${s.diskHit ? '（缓存）' : ''}` : '未找到内嵌字幕');
-                    if (['export','cache','cacheManage'].includes(viewState.menuPage)) render();
+                    if (['export','cache'].includes(viewState.menuPage)) render();
                     return s.meta;
                 }
                 finally {
@@ -81,7 +81,7 @@ import { extract } from '../services/extraction.mjs';
             })().catch(e => { s.metaPromise = null; if (active(s)) {
                 s.metaError = e.message;
                 status(s, `内嵌字幕检测失败：${e.message}（可手动重试）`);
-                if(['export','cache','cacheManage'].includes(viewState.menuPage))render();
+                if(['export','cache'].includes(viewState.menuPage))render();
             } throw e; });
         }
         return s.metaPromise;

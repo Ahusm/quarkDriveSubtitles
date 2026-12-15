@@ -17,7 +17,7 @@ with sync_playwright() as pw:
    assert tr.get_attribute('aria-expanded')=='false'
   # Check EVERY menu page, including settings pages and flyouts; reopening
   # must always start at main and not restore the stale hidden panel.
-  for labels in [('字幕设置 ›',),('字幕设置 ›','高级样式 ›'),('字幕设置 ›','存储与自动化 ›'),('字幕工具 ›',),('字幕工具 ›','导出字幕 ›'),('字幕工具 ›','预缓存字幕 ›'),('字幕工具 ›','按视频及轨道管理缓存 ›')]:
+  for labels in [('字幕设置 ›',),('字幕设置 ›','高级样式 ›'),('字幕设置 ›','存储与自动化 ›'),('字幕工具 ›',),('字幕工具 ›','导出字幕 ›'),('字幕工具 ›','预缓存字幕 ›')]:
    page(*labels);assert panel.is_visible();leave();open_menu();assert content.get_attribute('data-page')=='main';leave()
   for kind in ['embedded','external','conversion']:
    open_menu();host.locator(f'.parent[data-kind={kind}]').hover();host.locator('.sub').wait_for();leave()
