@@ -113,7 +113,7 @@
             }
         });
     }
-    async function readRange(source, start, end, valid = () => true) {
+    async function readRangeDirect(source, start, end, valid = () => true) {
         assert(valid() && Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 0 && end >= start, '无效 Range 或播放源已变化');
         const a = await request(source.url, { headers: { Range: `bytes=${start}-${end}` }, expectedRange: [start, end], limit: end - start + 1, signal: source.signal, onRetry: source.onRetry, onRangeInfo: info => { if (source.version) {
                 assert(info.etag === source.version.etag && info.total === source.version.total, '媒体版本已变化，请刷新视频后重试');
@@ -122,4 +122,62 @@
         return a;
     }
 
-export { MiB, WINDOW, assert, readRange, MAX_META, log, request, MAX_SUB, cancelled, validHost };
+    // Session-scoped, in-flight only: no extra byte cache or credential retention.
+    const rangeSchedulers = new WeakMap();
+    function createRangeScheduler(limit=4) {
+        const entries=new Set();let running=0,background=0;
+        const pump=()=>{
+            while(running<limit){
+                const waiting=[...entries].filter(e=>!e.started&&e.subs.size);
+                const e=waiting.find(e=>e.priority===0)|| (background<Math.max(1,limit-1)?waiting[0]:null);
+                if(!e)return;
+                e.started=true;e.background=e.priority!==0;running++;if(e.background)background++;
+                const notify=(id,event)=>{for(const sub of e.subs){try{sub.retry?.(id,event);}catch{}}};
+                void readRangeDirect({...e.source,signal:e.ac.signal,onRetry:notify},e.start,e.end).then(
+                    bytes=>finish(e,null,bytes),error=>finish(e,error));
+            }
+        };
+        function finish(e,error,bytes){
+            entries.delete(e);running--;if(e.background)background--;
+            for(const sub of e.subs){sub.cleanup();if(error)sub.reject(error);else if(!sub.valid())sub.reject(cancelled());else sub.resolve(bytes.subarray(sub.start-e.start,sub.end-e.start+1));}
+            e.subs.clear();pump();
+        }
+        function subscribe(source,start,end,valid=()=>true){
+            if(source.signal?.aborted||!valid())return Promise.reject(cancelled());
+            // Only a strong, validated version can share bytes. URL is part of
+            // identity so changes to the authorized media source stay isolated.
+            const v=source.version,identity=v&&/^"[^"\r\n]+"$/.test(v.etag)&&Number.isSafeInteger(v.total)&&v.total>end&&!source.onRangeInfo?JSON.stringify([source.url,v.etag,v.total]):null;
+            // Split only around already queued/in-flight bytes. No speculative
+            // expansion, and cap assembly size to subtitle-range limits.
+            const covering=identity&&[...entries].find(x=>x.identity===identity&&!x.ac.signal.aborted&&x.start<=start&&x.end>=end);
+            const overlap=!covering&&identity&&end-start<262144&&[...entries].find(x=>x.identity===identity&&!x.ac.signal.aborted&&x.start<=end&&x.end>=start&&!(x.start<=start&&x.end>=end));
+            if(overlap){
+                const a=Math.max(start,overlap.start),b=Math.min(end,overlap.end),parts=[];
+                const ac=new AbortController(),relay=()=>ac.abort();source.signal?.addEventListener('abort',relay,{once:true});
+                const scoped={...source,signal:ac.signal};
+                parts.push([a,b]);if(start<a)parts.push([start,a-1]);if(b<end)parts.push([b+1,end]);
+                return Promise.all(parts.map(async ([lo,hi])=>[lo,await subscribe(scoped,lo,hi,valid)]))
+                    .then(chunks=>{const out=new Uint8Array(end-start+1);for(const [lo,bytes] of chunks)out.set(bytes,lo-start);return out;})
+                    .catch(error=>{ac.abort();throw error;}).finally(()=>source.signal?.removeEventListener('abort',relay));
+            }
+            const priority=source.priority==='background'?1:0;
+            let e=covering;
+            if(!e){e={identity,source:{url:source.url,version:v,onRangeInfo:source.onRangeInfo},start,end,priority,started:false,ac:new AbortController(),subs:new Set()};entries.add(e);}
+            e.priority=Math.min(e.priority,priority);
+            return new Promise((resolve,reject)=>{
+                const sub={start,end,resolve,reject,valid,retry:source.onRetry,cleanup:()=>source.signal?.removeEventListener('abort',abort)};
+                const abort=()=>{sub.cleanup();e.subs.delete(sub);reject(cancelled());if(!e.subs.size){entries.delete(e);e.ac.abort();}pump();};
+                e.subs.add(sub);source.signal?.addEventListener('abort',abort,{once:true});pump();
+            });
+        }
+        return subscribe;
+    }
+    function readRange(source,start,end,valid=()=>true){
+        if(!source.schedulerScope)return readRangeDirect(source,start,end,valid);
+        if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||start<0||end<start)return Promise.reject(Error('无效 Range'));
+        let scheduler=rangeSchedulers.get(source.schedulerScope);
+        if(!scheduler){scheduler=createRangeScheduler();rangeSchedulers.set(source.schedulerScope,scheduler);}
+        return scheduler(source,start,end,valid);
+    }
+
+export { createRangeScheduler, MiB, WINDOW, assert, readRange, MAX_META, log, request, MAX_SUB, cancelled, validHost };

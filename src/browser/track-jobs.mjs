@@ -38,7 +38,7 @@ import { exportStatus } from '../ui/track-jobs.mjs';
                 if(pct!==lastPercent||retrying.size){lastPercent=pct;job.percent=pct;job.label=retrying.size?`${action}重试中 · ${pct}%`:`正在${action} · ${pct}%`;exportStatus(root);}};
             const key=n=>root.diskAsset&&cacheEpoch===diskEpoch?windowKey(root.diskAsset,id,n):null;
             let persisted=true;
-            const result=await (caching?collectTrackSamples:collectSrt)({url:root.url,signal:ac.signal,version:root.mediaVersion,onRetry:(rid,event)=>{if(event)retrying.set(rid,event);else retrying.delete(rid);lastPercent=-1;show(job.done||0,job.total||1);}},root.indexes.get(id),{
+            const result=await (caching?collectTrackSamples:collectSrt)({url:root.url,schedulerScope:root,priority:'background',signal:ac.signal,version:root.mediaVersion,onRetry:(rid,event)=>{if(event)retrying.set(rid,event);else retrying.delete(rid);lastPercent=-1;show(job.done||0,job.total||1);}},root.indexes.get(id),{
                 playbackCache:root.raw.get(id),valid,conversion:job.conversion,
                 getWindow:async n=>{const k=key(n);return k?diskGet(k):null;},
                 putWindow:async(n,entries)=>{const k=key(n);if(k&&valid()){if(!await diskPut(k,entries,new TextEncoder().encode(JSON.stringify(entries)).length+256,cacheEpoch,fence))persisted=false;}else persisted=false;},

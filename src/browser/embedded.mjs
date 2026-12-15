@@ -161,7 +161,7 @@ import { extract } from '../services/extraction.mjs';
                     for (const [k,v] of persisted) if (!cache.has(k)) cache.set(k,v);
                 }
                 try {
-                    await extract({ url: s.url, signal: ac.signal, version: s.mediaVersion, onRetry: (id, event) => progressRetry(s, 'selection', token, id, event) }, idx, n * WINDOW, (n + 1) * WINDOW, cache, (done, total) => { if (!active(s) || s.job !== job || ac.signal.aborted || !total)
+                    await extract({ url: s.url, schedulerScope: rootSession(s), signal: ac.signal, version: s.mediaVersion, onRetry: (id, event) => progressRetry(s, 'selection', token, id, event) }, idx, n * WINDOW, (n + 1) * WINDOW, cache, (done, total) => { if (!active(s) || s.job !== job || ac.signal.aborted || !total)
                         return; if (!token)
                         token = progressStart(s, 'selection', '正在加载字幕', 'embedded'); progressUpdate(s, 'selection', token, `正在加载字幕（${missing.indexOf(n) + 1}/${missing.length} 段） · ${done}/${total} 请求`, done, total); }, { at: Math.max(n * WINDOW, s.video.currentTime - s.offset), onBatch: batch => { if (active(s) && s.job === job && !ac.signal.aborted)
                             append(s, batch); } });
