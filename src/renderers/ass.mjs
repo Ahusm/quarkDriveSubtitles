@@ -1,5 +1,5 @@
 import { assScaleFor } from '../core/style.mjs';
-import { assFontNames, assFontReport, validateAssFontFiles } from '../core/ass-fonts.mjs';
+import { assFontNames, assDeclaredFonts, assFontReport, validateAssFontFiles } from '../core/ass-fonts.mjs';
 import { MiB, assert, cancelled, log } from '../core/transport.mjs';
 import { createIdbConnection, idbReq, runIdbTransaction } from '../storage/idb.mjs';
 import { active, rootSession, selectedSlot } from '../browser/session-utils.mjs';
@@ -140,14 +140,14 @@ import { convertAssDocument, scaleAssDocument } from '../core/conversion.mjs';
                 const bytes=new Uint8Array(await file.arrayBuffer());
                 if(epoch!==assFontEpoch)throw cancelled();
                 const names=assFontNames(bytes);
-                next.push({names,url:URL.createObjectURL(new Blob([bytes],{type:'application/octet-stream'}))});
+                next.push({names,url:URL.createObjectURL(file)});
             }
             if(epoch!==assFontEpoch)throw cancelled();
         }catch(e){for(const f of next)URL.revokeObjectURL(f.url);throw e;}
         const old=assLocalFonts;assLocalFonts=next;assFontRevision++;
         const root=runtimeState.session;
-        if(root){for(const slot of [root,root.secondary]){disposeAss(slot);slot.assFailure=null;}reconcileAss(root);}
-        for(const f of old)URL.revokeObjectURL(f.url);
+        try{if(root){for(const slot of [root,root.secondary]){disposeAss(slot);slot.assFailure=null;}reconcileAss(root);}}
+        finally{for(const f of old)URL.revokeObjectURL(f.url);}
     }
     function releaseAssAssets(){assFontEpoch++;assFontRevision++;for(const f of assLocalFonts)URL.revokeObjectURL(f.url);assLocalFonts=[];const pending=assAssetsPromise;assAssetsPromise=null;assAssetsAbort?.abort();assAssetsAbort=null;pending?.then(x=>{for(const url of x.urls)URL.revokeObjectURL(url);},()=>{});}
     function assBlockReason(s){
@@ -197,7 +197,7 @@ import { convertAssDocument, scaleAssDocument } from '../core/conversion.mjs';
     }
     function showAssDiagnostic(){
         const s=runtimeState.session,slots=s?.dualEnabled?[s,s.secondary]:[s];
-        const text=['ASS 特效诊断 · v0.4.0',...slots.flatMap(slot=>{const x=assState(slot);return [(slot?.owner?'副字幕：':'主字幕：')+x.short,x.detail];}),'资源阶段：'+assAssetStage,'引擎缓存命中：'+assCacheHits+'/'+(assCacheHits+assCacheMisses),'双字幕：'+(s?.dualEnabled?'开启':'关闭'),'同步分区：'+(viewState.prefs.secondarySync?'开启':'关闭'),'繁简转换：'+viewState.prefs.conversion].join('\n');
+        const text=['ASS 特效诊断',...slots.flatMap(slot=>{const x=assState(slot);return [(slot?.owner?'副字幕：':'主字幕：')+x.short,x.detail];}),'资源阶段：'+assAssetStage,'引擎缓存命中：'+assCacheHits+'/'+(assCacheHits+assCacheMisses),'双字幕：'+(s?.dualEnabled?'开启':'关闭'),'同步分区：'+(viewState.prefs.secondarySync?'开启':'关闭'),'繁简转换：'+viewState.prefs.conversion].join('\n');
         log(text);window.prompt('请复制诊断内容（不包含字幕正文或视频地址）',text);
     }
     function disposeAss(s,restore=true){
@@ -242,7 +242,12 @@ import { convertAssDocument, scaleAssDocument } from '../core/conversion.mjs';
         const boxKey=[left,top,g.width/dx,g.height/dy,clipPath].join(':');
         if(boxKey!==a.box){Object.assign(a.layer.style,{left:left+'px',top:top+'px',width:g.width/dx+'px',height:g.height/dy+'px',clipPath});a.box=boxKey;}
         // Preserve the authored aspect ratio; cap pixel workload in fullscreen.
-        const scale=Math.min(1,1080/full.height,1920/full.width),w=Math.max(1,Math.round(full.width*scale)),h=Math.max(1,Math.round(full.height*scale));
+        // Stable linked dual ASS regions are smaller than the video. Use up to
+        // 2x their CSS pixels, without exceeding the existing full-frame cap.
+        // Mixed ASS/native bands can vary per cue; keep those resolutions stable.
+        const root=rootSession(s),dualBand=band&&root.assRender?.ready&&root.secondary.assRender?.ready;
+        const density=Math.max(1.5,Math.min(2,window.devicePixelRatio||1));
+        const scale=Math.min(1,1080/full.height,1920/full.width,dualBand?density*g.height/full.height:1),w=Math.max(1,Math.round(full.width*scale)),h=Math.max(1,Math.round(full.height*scale));
         const key=w+':'+h;
         if(key!==a.size){a.engine.resize(w,h,0,0);Object.assign(a.canvas.style,{width:'100%',height:'100%',left:'0',top:'0'});a.size=key;force=true;}
         a.geometryAt=performance.now();
@@ -296,7 +301,8 @@ import { convertAssDocument, scaleAssDocument } from '../core/conversion.mjs';
             if(!valid())return;
             a.stage='处理 ASS 字幕正文';updateAssStatus();
             const content=scaleAssDocument(convertAssDocument(s.assText,a.mode),a.scale);
-            a.fontReport=assFontReport(s.assText,assLocalFonts.flatMap(f=>f.names));
+            if(s.assFontDeclaration?.text!==s.assText)s.assFontDeclaration={text:s.assText,declared:assDeclaredFonts(s.assText)};
+            a.fontReport=assFontReport(s.assFontDeclaration.declared,assLocalFonts.flatMap(f=>f.names));
             if(!valid())return;
             a.stage='创建 Worker / 初始化 libass';updateAssStatus();
             const layer=document.createElement('div'),canvas=document.createElement('canvas');

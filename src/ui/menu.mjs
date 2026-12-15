@@ -275,7 +275,7 @@ import { showProgress } from './progress.mjs';
         if(viewState.prefs.assEffects){
             const fontInput=node('input');fontInput.type='file';fontInput.accept='.ttf,.otf';fontInput.multiple=true;fontInput.hidden=true;
             const fontLabel=node('div','head',`本页本地字体：${localAssFontCount()} 个（不保存、不上传）`);fontLabel.setAttribute('role','status');
-            const choose=button('选择本地 ASS 字体…',()=>fontInput.click()),clear=button('清除本地 ASS 字体',()=>void changeFonts([]),!localAssFontCount());
+            const choose=button('选择本地 ASS 字体…',()=>fontInput.click()),clear=button('清除本地 ASS 字体',()=>void changeFonts([]));clear.disabled=!localAssFontCount();
             const changeFonts=async files=>{choose.disabled=clear.disabled=true;try{await replaceLocalAssFonts(files);fontLabel.textContent=`本页本地字体：${localAssFontCount()} 个（不保存、不上传）`;}catch(e){fontLabel.textContent='字体加载失败：'+e.message;}finally{choose.disabled=false;clear.disabled=!localAssFontCount();}};
             fontInput.onchange=()=>{const files=Array.from(fontInput.files||[]);fontInput.value='';if(files.length)void changeFonts(files);};
             p.append(fontInput,choose,clear,fontLabel);

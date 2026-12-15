@@ -8,7 +8,7 @@ function assFontTable(bytes){
     const tables=new Map();
     for(let i=0;i<count;i++){
         const p=12+i*16,tag=v.getUint32(p),offset=v.getUint32(p+8),size=v.getUint32(p+12);
-        if(offset>v.byteLength||size>v.byteLength-offset||tables.has(tag))throw Error('字体表损坏');
+        if(offset<12+count*16||offset>v.byteLength||size>v.byteLength-offset||tables.has(tag))throw Error('字体表损坏');
         tables.set(tag,{offset,size});
     }
     if(!tables.has(0x6e616d65)||!tables.has(0x636d6170)||!tables.has(0x68656164))throw Error('字体缺少必要数据表');
@@ -40,7 +40,8 @@ function assFontNames(bytes){
 function assDeclaredFonts(text){
     const names=new Set();let section='',font=-1,fields=0,truncated=false;
     const add=value=>{const name=normalizeAssFontName(value);if(!name||name.length>256)return;if(names.size<128)names.add(name);else if(!names.has(name))truncated=true;};
-    for(const line of text.split(/\r\n|\r|\n/)){
+    for(const match of text.matchAll(/[^\r\n]+/g)){
+        const line=match[0];
         const header=/^\s*\[([^\]]+)\]/.exec(line);
         if(header){section=header[1].trim().toLowerCase();font=-1;fields=0;continue;}
         const format=/^\s*Format\s*:\s*(.*)$/i.exec(line);
@@ -56,7 +57,7 @@ function assDeclaredFonts(text){
     return {names:[...names],truncated};
 }
 function assFontReport(text,localNames){
-    const declared=assDeclaredFonts(text),known=new Set(['noto sans cjk sc',...localNames]);
+    const declared=typeof text==='string'?assDeclaredFonts(text):text,known=new Set(['noto sans cjk sc',...localNames]);
     return {unknown:declared.names.filter(name=>!known.has(name)),matched:declared.names.filter(name=>known.has(name)),truncated:declared.truncated};
 }
 export { assFontTable, validateAssFontFiles, assFontNames, assDeclaredFonts, assFontReport };

@@ -31,7 +31,7 @@ import { conversionModes, normalizeAssScale } from './conversion.mjs';
         if (Number.isFinite(x.outlineWidth)) out.outlineWidth=Math.round(Math.max(0,Math.min(4,x.outlineWidth))*2)/2;
         return out;
     }
-    function assScaleFor(style,secondary=false){return secondary&&style.secondaryAssFontScale!==null?normalizeAssScale(style.secondaryAssFontScale):normalizeAssScale(style.assFontScale);}
+    function assScaleFor(style,secondary=false){return secondary&&Number.isFinite(style.secondaryAssFontScale)?normalizeAssScale(style.secondaryAssFontScale):normalizeAssScale(style.assFontScale);}
     function readStyle(storage) {
         try { return normalizeStyle(JSON.parse(storage.getItem('qds-subtitle-style') || '{}')); }
         catch { return {...defaults}; }

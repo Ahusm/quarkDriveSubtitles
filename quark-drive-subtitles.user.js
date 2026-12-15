@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         夸克网盘网页字幕增强
 // @namespace    local.quark.drive.subtitles
-// @version      0.4.2
+// @version      0.4.3
 // @description  原播放器内嵌 tx3g 字幕、外挂字幕、网盘字幕选择、同目录匹配、双字幕、高级样式、SRT 导出、ASS 原始特效及轨道缓存状态
 // @match        https://pan.quark.cn/*
 // @grant        GM_xmlhttpRequest
@@ -1438,7 +1438,7 @@
         if (Number.isFinite(x.outlineWidth)) out.outlineWidth=Math.round(Math.max(0,Math.min(4,x.outlineWidth))*2)/2;
         return out;
     }
-    function assScaleFor(style,secondary=false){return secondary&&style.secondaryAssFontScale!==null?normalizeAssScale(style.secondaryAssFontScale):normalizeAssScale(style.assFontScale);}
+    function assScaleFor(style,secondary=false){return secondary&&Number.isFinite(style.secondaryAssFontScale)?normalizeAssScale(style.secondaryAssFontScale):normalizeAssScale(style.assFontScale);}
     function readStyle(storage) {
         try { return normalizeStyle(JSON.parse(storage.getItem('qds-subtitle-style') || '{}')); }
         catch { return {...defaults}; }
@@ -1476,7 +1476,7 @@ function assFontTable(bytes){
     const tables=new Map();
     for(let i=0;i<count;i++){
         const p=12+i*16,tag=v.getUint32(p),offset=v.getUint32(p+8),size=v.getUint32(p+12);
-        if(offset>v.byteLength||size>v.byteLength-offset||tables.has(tag))throw Error('字体表损坏');
+        if(offset<12+count*16||offset>v.byteLength||size>v.byteLength-offset||tables.has(tag))throw Error('字体表损坏');
         tables.set(tag,{offset,size});
     }
     if(!tables.has(0x6e616d65)||!tables.has(0x636d6170)||!tables.has(0x68656164))throw Error('字体缺少必要数据表');
@@ -1508,7 +1508,8 @@ function assFontNames(bytes){
 function assDeclaredFonts(text){
     const names=new Set();let section='',font=-1,fields=0,truncated=false;
     const add=value=>{const name=normalizeAssFontName(value);if(!name||name.length>256)return;if(names.size<128)names.add(name);else if(!names.has(name))truncated=true;};
-    for(const line of text.split(/\r\n|\r|\n/)){
+    for(const match of text.matchAll(/[^\r\n]+/g)){
+        const line=match[0];
         const header=/^\s*\[([^\]]+)\]/.exec(line);
         if(header){section=header[1].trim().toLowerCase();font=-1;fields=0;continue;}
         const format=/^\s*Format\s*:\s*(.*)$/i.exec(line);
@@ -1524,7 +1525,7 @@ function assDeclaredFonts(text){
     return {names:[...names],truncated};
 }
 function assFontReport(text,localNames){
-    const declared=assDeclaredFonts(text),known=new Set(['noto sans cjk sc',...localNames]);
+    const declared=typeof text==='string'?assDeclaredFonts(text):text,known=new Set(['noto sans cjk sc',...localNames]);
     return {unknown:declared.names.filter(name=>!known.has(name)),matched:declared.names.filter(name=>known.has(name)),truncated:declared.truncated};
 }
     // Module: test-api.mjs
@@ -1881,14 +1882,14 @@ function assFontReport(text,localNames){
                 const bytes=new Uint8Array(await file.arrayBuffer());
                 if(epoch!==assFontEpoch)throw cancelled();
                 const names=assFontNames(bytes);
-                next.push({names,url:URL.createObjectURL(new Blob([bytes],{type:'application/octet-stream'}))});
+                next.push({names,url:URL.createObjectURL(file)});
             }
             if(epoch!==assFontEpoch)throw cancelled();
         }catch(e){for(const f of next)URL.revokeObjectURL(f.url);throw e;}
         const old=assLocalFonts;assLocalFonts=next;assFontRevision++;
         const root=runtimeState.session;
-        if(root){for(const slot of [root,root.secondary]){disposeAss(slot);slot.assFailure=null;}reconcileAss(root);}
-        for(const f of old)URL.revokeObjectURL(f.url);
+        try{if(root){for(const slot of [root,root.secondary]){disposeAss(slot);slot.assFailure=null;}reconcileAss(root);}}
+        finally{for(const f of old)URL.revokeObjectURL(f.url);}
     }
     function releaseAssAssets(){assFontEpoch++;assFontRevision++;for(const f of assLocalFonts)URL.revokeObjectURL(f.url);assLocalFonts=[];const pending=assAssetsPromise;assAssetsPromise=null;assAssetsAbort?.abort();assAssetsAbort=null;pending?.then(x=>{for(const url of x.urls)URL.revokeObjectURL(url);},()=>{});}
     function assBlockReason(s){
@@ -1938,7 +1939,7 @@ function assFontReport(text,localNames){
     }
     function showAssDiagnostic(){
         const s=runtimeState.session,slots=s?.dualEnabled?[s,s.secondary]:[s];
-        const text=['ASS 特效诊断 · v0.4.0',...slots.flatMap(slot=>{const x=assState(slot);return [(slot?.owner?'副字幕：':'主字幕：')+x.short,x.detail];}),'资源阶段：'+assAssetStage,'引擎缓存命中：'+assCacheHits+'/'+(assCacheHits+assCacheMisses),'双字幕：'+(s?.dualEnabled?'开启':'关闭'),'同步分区：'+(viewState.prefs.secondarySync?'开启':'关闭'),'繁简转换：'+viewState.prefs.conversion].join('\n');
+        const text=['ASS 特效诊断',...slots.flatMap(slot=>{const x=assState(slot);return [(slot?.owner?'副字幕：':'主字幕：')+x.short,x.detail];}),'资源阶段：'+assAssetStage,'引擎缓存命中：'+assCacheHits+'/'+(assCacheHits+assCacheMisses),'双字幕：'+(s?.dualEnabled?'开启':'关闭'),'同步分区：'+(viewState.prefs.secondarySync?'开启':'关闭'),'繁简转换：'+viewState.prefs.conversion].join('\n');
         log(text);window.prompt('请复制诊断内容（不包含字幕正文或视频地址）',text);
     }
     function disposeAss(s,restore=true){
@@ -1983,7 +1984,12 @@ function assFontReport(text,localNames){
         const boxKey=[left,top,g.width/dx,g.height/dy,clipPath].join(':');
         if(boxKey!==a.box){Object.assign(a.layer.style,{left:left+'px',top:top+'px',width:g.width/dx+'px',height:g.height/dy+'px',clipPath});a.box=boxKey;}
         // Preserve the authored aspect ratio; cap pixel workload in fullscreen.
-        const scale=Math.min(1,1080/full.height,1920/full.width),w=Math.max(1,Math.round(full.width*scale)),h=Math.max(1,Math.round(full.height*scale));
+        // Stable linked dual ASS regions are smaller than the video. Use up to
+        // 2x their CSS pixels, without exceeding the existing full-frame cap.
+        // Mixed ASS/native bands can vary per cue; keep those resolutions stable.
+        const root=rootSession(s),dualBand=band&&root.assRender?.ready&&root.secondary.assRender?.ready;
+        const density=Math.max(1.5,Math.min(2,window.devicePixelRatio||1));
+        const scale=Math.min(1,1080/full.height,1920/full.width,dualBand?density*g.height/full.height:1),w=Math.max(1,Math.round(full.width*scale)),h=Math.max(1,Math.round(full.height*scale));
         const key=w+':'+h;
         if(key!==a.size){a.engine.resize(w,h,0,0);Object.assign(a.canvas.style,{width:'100%',height:'100%',left:'0',top:'0'});a.size=key;force=true;}
         a.geometryAt=performance.now();
@@ -2037,7 +2043,8 @@ function assFontReport(text,localNames){
             if(!valid())return;
             a.stage='处理 ASS 字幕正文';updateAssStatus();
             const content=scaleAssDocument(convertAssDocument(s.assText,a.mode),a.scale);
-            a.fontReport=assFontReport(s.assText,assLocalFonts.flatMap(f=>f.names));
+            if(s.assFontDeclaration?.text!==s.assText)s.assFontDeclaration={text:s.assText,declared:assDeclaredFonts(s.assText)};
+            a.fontReport=assFontReport(s.assFontDeclaration.declared,assLocalFonts.flatMap(f=>f.names));
             if(!valid())return;
             a.stage='创建 Worker / 初始化 libass';updateAssStatus();
             const layer=document.createElement('div'),canvas=document.createElement('canvas');
@@ -2054,7 +2061,7 @@ function assFontReport(text,localNames){
     // Module: renderers/native.mjs
     // ---- 11. Subtitle selection and rendering ----
     function stopSelection(s) {
-        disposeAss(s,false);s.assText=null;s.assFailure=null;s.assConversionMode=null;s.assFontScale=null;
+        disposeAss(s,false);s.assText=null;s.assFontDeclaration=null;s.assFailure=null;s.assConversionMode=null;s.assFontScale=null;
         s.intent++;
         s.job?.abort();
         s.windowAbort?.abort();
@@ -3313,7 +3320,7 @@ function assFontReport(text,localNames){
         if(viewState.prefs.assEffects){
             const fontInput=node('input');fontInput.type='file';fontInput.accept='.ttf,.otf';fontInput.multiple=true;fontInput.hidden=true;
             const fontLabel=node('div','head',`本页本地字体：${localAssFontCount()} 个（不保存、不上传）`);fontLabel.setAttribute('role','status');
-            const choose=button('选择本地 ASS 字体…',()=>fontInput.click()),clear=button('清除本地 ASS 字体',()=>void changeFonts([]),!localAssFontCount());
+            const choose=button('选择本地 ASS 字体…',()=>fontInput.click()),clear=button('清除本地 ASS 字体',()=>void changeFonts([]));clear.disabled=!localAssFontCount();
             const changeFonts=async files=>{choose.disabled=clear.disabled=true;try{await replaceLocalAssFonts(files);fontLabel.textContent=`本页本地字体：${localAssFontCount()} 个（不保存、不上传）`;}catch(e){fontLabel.textContent='字体加载失败：'+e.message;}finally{choose.disabled=false;clear.disabled=!localAssFontCount();}};
             fontInput.onchange=()=>{const files=Array.from(fontInput.files||[]);fontInput.value='';if(files.length)void changeFonts(files);};
             p.append(fontInput,choose,clear,fontLabel);

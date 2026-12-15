@@ -10,7 +10,7 @@ import { loadWindow } from '../browser/embedded.mjs';
 
     // ---- 11. Subtitle selection and rendering ----
     function stopSelection(s) {
-        disposeAss(s,false);s.assText=null;s.assFailure=null;s.assConversionMode=null;s.assFontScale=null;
+        disposeAss(s,false);s.assText=null;s.assFontDeclaration=null;s.assFailure=null;s.assConversionMode=null;s.assFontScale=null;
         s.intent++;
         s.job?.abort();
         s.windowAbort?.abort();

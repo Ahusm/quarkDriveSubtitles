@@ -38,7 +38,7 @@ with sync_playwright() as pw:
  check(p.evaluate('engines.filter(e=>!e.dead).length')==2,'independent active renderer instances')
  check(p.evaluate('assAssets.length')==8,'single anonymous resource load shared across two workers')
  check(p.evaluate('new Set(engines.map(e=>e.o.workerUrl)).size===1 && new Set(engines.map(e=>e.o.fallbackFont)).size===1'),'shared worker and font blob URLs')
- q=boxes();check(q['primary']['b']<=q['secondary']['y'],'linked regions are disjoint and primary is above secondary')
+ q=boxes();check(p.evaluate("engines.filter(e=>!e.dead).every(e=>e.o.canvas.width<document.querySelector('video').getBoundingClientRect().width)"),'linked dual ASS canvas avoids full-frame pixel workload');check(q['primary']['b']<=q['secondary']['y'],'linked regions are disjoint and primary is above secondary')
  ratio=q['primary']['w']/q['primary']['h'];check(abs(ratio-(q['secondary']['w']/q['secondary']['h']))<.03,'both regions preserve source aspect ratio')
  setting();setrange('主副字幕垂直间距',6);p.wait_for_timeout(200);q2=boxes();check(q2['secondary']['y']-q2['primary']['b']>q['secondary']['y']-q['primary']['b']+10,'gap slider moves regions apart')
  # Geometry assertions below inspect the canvas directly.
