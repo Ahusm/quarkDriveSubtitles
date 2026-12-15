@@ -4,7 +4,7 @@ import { closeDialog, fitPanel, hideSub, isSettingsPage, navigateSettings, openC
 import { applyStyle, button, node, viewState } from './style.mjs';
 import { active, otherSlot, rootSession, selectedSlot, status, title } from '../browser/session-utils.mjs';
 import { browse, external, loadCloud, localFiles } from '../browser/external.mjs';
-import { FONT_OPTIONS, clampPercent, defaults } from '../core/style.mjs';
+import { assScaleFor, FONT_OPTIONS, clampPercent, defaults } from '../core/style.mjs';
 import { refreshCues, updateConversion } from '../renderers/native.mjs';
 import { normalizeAssScale } from '../core/conversion.mjs';
 import { cancelAuto, choiceState, closeByUser, ensureDirectorySubtitles, persistChoices } from '../browser/choice-controller.mjs';
@@ -236,10 +236,14 @@ import { showProgress } from './progress.mjs';
             seg.append(b);
         }
         row('字幕大小', seg,'native');
-        const scaleControl=node('div','shift position-control'),scaleSlider=node('input'),scaleValue=node('span','position-value',viewState.prefs.assFontScale+'%');
-        scaleSlider.type='range';scaleSlider.min=50;scaleSlider.max=200;scaleSlider.step=5;scaleSlider.value=viewState.prefs.assFontScale;scaleSlider.setAttribute('aria-label','ASS 字号缩放');
+        if(s.owner&&viewState.prefs.assEffects){
+            row('副字幕独立 ASS 字号',toggleControl('副字幕独立 ASS 字号',viewState.prefs.secondaryAssFontScale!==null,'关闭时副字幕跟随主字幕 ASS 字号；独立于位置同步',next=>{viewState.prefs.secondaryAssFontScale=next?viewState.prefs.assFontScale:null;applyStyle(s);render();}));
+        }
+        const scaleKey=s.owner&&viewState.prefs.secondaryAssFontScale!==null?'secondaryAssFontScale':'assFontScale';
+        const scaleControl=node('div','shift position-control'),scaleSlider=node('input'),scaleValue=node('span','position-value',assScaleFor(viewState.prefs,!!s.owner)+'%');
+        scaleSlider.type='range';scaleSlider.min=50;scaleSlider.max=200;scaleSlider.step=5;scaleSlider.value=viewState.prefs[scaleKey];scaleSlider.setAttribute('aria-label','ASS 字号缩放');
         scaleSlider.oninput=()=>{scaleValue.textContent=scaleSlider.value+'%';};
-        scaleSlider.onchange=()=>{viewState.prefs.assFontScale=normalizeAssScale(+scaleSlider.value);scaleValue.textContent=viewState.prefs.assFontScale+'%';applyStyle(s);};
+        scaleSlider.onchange=()=>{viewState.prefs[scaleKey]=normalizeAssScale(+scaleSlider.value);scaleValue.textContent=viewState.prefs[scaleKey]+'%';applyStyle(s);};
         scaleControl.append(scaleSlider,scaleValue);row('ASS 字号缩放',scaleControl,'scale');
         const advanced = button('高级样式 ›', () => navigateSettings('advanced'));
         advanced.dataset.assControl='native';p.append(advanced);

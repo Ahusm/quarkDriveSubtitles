@@ -11,7 +11,7 @@ import { conversionModes, normalizeAssScale } from './conversion.mjs';
         serif: ['衬线', '"Times New Roman", SimSun, serif'],
         mono: ['等宽', 'Consolas, monospace']
     });
-    const defaults = Object.freeze({ color: '#ffffff', x: 50, y: 100, size: 'normal', opacity: 50, conversion: 'original', autoMatch: true, secondaryX: 50, secondaryY: 8, secondarySync: false, secondaryGap: 1, font: 'default', bold: false, outlineWidth: 0, outlineColor: '#000000', shadow: 0, assEffects: false, assFontScale: 100 });
+    const defaults = Object.freeze({ color: '#ffffff', x: 50, y: 100, size: 'normal', opacity: 50, conversion: 'original', autoMatch: true, secondaryX: 50, secondaryY: 8, secondarySync: false, secondaryGap: 1, font: 'default', bold: false, outlineWidth: 0, outlineColor: '#000000', shadow: 0, assEffects: false, assFontScale: 100, secondaryAssFontScale: null });
     const clampPercent = v => Math.max(0, Math.min(100, v));
     const sizeFactors = Object.freeze({small:.75, normal:1, large:1.3, huge:1.6});
     const validColor = x => typeof x === 'string' && /^#[0-9a-f]{6}$/i.test(x);
@@ -25,11 +25,13 @@ import { conversionModes, normalizeAssScale } from './conversion.mjs';
         if (conversionModes.includes(x.conversion)) out.conversion=x.conversion;
         for (const key of ['autoMatch','secondarySync','bold','assEffects']) if (typeof x[key]==='boolean') out[key]=x[key];
         out.assFontScale=normalizeAssScale(x.assFontScale);
+        out.secondaryAssFontScale=Number.isFinite(x.secondaryAssFontScale)?normalizeAssScale(x.secondaryAssFontScale):null;
         if (Number.isFinite(x.secondaryGap)) out.secondaryGap=Math.max(0,Math.min(10,x.secondaryGap));
         if (typeof x.font==='string' && Object.hasOwn(FONT_OPTIONS,x.font)) out.font=x.font;
         if (Number.isFinite(x.outlineWidth)) out.outlineWidth=Math.round(Math.max(0,Math.min(4,x.outlineWidth))*2)/2;
         return out;
     }
+    function assScaleFor(style,secondary=false){return secondary&&style.secondaryAssFontScale!==null?normalizeAssScale(style.secondaryAssFontScale):normalizeAssScale(style.assFontScale);}
     function readStyle(storage) {
         try { return normalizeStyle(JSON.parse(storage.getItem('qds-subtitle-style') || '{}')); }
         catch { return {...defaults}; }
@@ -57,4 +59,4 @@ import { conversionModes, normalizeAssScale } from './conversion.mjs';
         return `${style.bold?'bold ':''}${Math.max(12,h*.05)*sizeFactors[style.size]}px ${FONT_OPTIONS[style.font][1] || 'sans-serif'}`;
     }
 
-export { normalizeStyle, readStyle, captionShadow, captionCss, measureFont, defaults, sizeFactors, clampPercent, FONT_OPTIONS };
+export { assScaleFor, normalizeStyle, readStyle, captionShadow, captionCss, measureFont, defaults, sizeFactors, clampPercent, FONT_OPTIONS };

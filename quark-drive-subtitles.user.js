@@ -1418,7 +1418,7 @@
         serif: ['衬线', '"Times New Roman", SimSun, serif'],
         mono: ['等宽', 'Consolas, monospace']
     });
-    const defaults = Object.freeze({ color: '#ffffff', x: 50, y: 100, size: 'normal', opacity: 50, conversion: 'original', autoMatch: true, secondaryX: 50, secondaryY: 8, secondarySync: false, secondaryGap: 1, font: 'default', bold: false, outlineWidth: 0, outlineColor: '#000000', shadow: 0, assEffects: false, assFontScale: 100 });
+    const defaults = Object.freeze({ color: '#ffffff', x: 50, y: 100, size: 'normal', opacity: 50, conversion: 'original', autoMatch: true, secondaryX: 50, secondaryY: 8, secondarySync: false, secondaryGap: 1, font: 'default', bold: false, outlineWidth: 0, outlineColor: '#000000', shadow: 0, assEffects: false, assFontScale: 100, secondaryAssFontScale: null });
     const clampPercent = v => Math.max(0, Math.min(100, v));
     const sizeFactors = Object.freeze({small:.75, normal:1, large:1.3, huge:1.6});
     const validColor = x => typeof x === 'string' && /^#[0-9a-f]{6}$/i.test(x);
@@ -1432,11 +1432,13 @@
         if (conversionModes.includes(x.conversion)) out.conversion=x.conversion;
         for (const key of ['autoMatch','secondarySync','bold','assEffects']) if (typeof x[key]==='boolean') out[key]=x[key];
         out.assFontScale=normalizeAssScale(x.assFontScale);
+        out.secondaryAssFontScale=Number.isFinite(x.secondaryAssFontScale)?normalizeAssScale(x.secondaryAssFontScale):null;
         if (Number.isFinite(x.secondaryGap)) out.secondaryGap=Math.max(0,Math.min(10,x.secondaryGap));
         if (typeof x.font==='string' && Object.hasOwn(FONT_OPTIONS,x.font)) out.font=x.font;
         if (Number.isFinite(x.outlineWidth)) out.outlineWidth=Math.round(Math.max(0,Math.min(4,x.outlineWidth))*2)/2;
         return out;
     }
+    function assScaleFor(style,secondary=false){return secondary&&style.secondaryAssFontScale!==null?normalizeAssScale(style.secondaryAssFontScale):normalizeAssScale(style.assFontScale);}
     function readStyle(storage) {
         try { return normalizeStyle(JSON.parse(storage.getItem('qds-subtitle-style') || '{}')); }
         catch { return {...defaults}; }
@@ -1528,7 +1530,7 @@ function assFontReport(text,localNames){
     // Module: test-api.mjs
     // Node test harness imports the exact shipped implementation, not a copy.
     if (typeof module === 'object' && module.exports) {
-        module.exports = { assFontTable, validateAssFontFiles, assFontNames, assDeclaredFonts, assFontReport, coverageKeys, coverageLabel, trackCoverage, preloadWindows, createRangeScheduler, diskFence, diskScopes, diskDeleteScope, diskCoverage, registerTimeline, timelineWindow, scaleAssDocument, normalizeAssScale, convertAssDocument, exportRanges, collectSrt, collectTrackSamples, srtTime, srtBlock, exportFilename, normalizeStyle, readStyle, captionShadow, captionCss, measureFont, directorySubtitles, listSubtitleFolder, autoMatches, automaticAllowed, readChoices, saveChoice, matchPreference, trackIdentity, validChoice, diskOpen, diskGet, diskPut, diskDrop, diskStats, diskClear, assetKey, windowKey, windowEntries, mergeWindow, convertChinese, cueText, trackDescription, request, readRange, readMoov, parseMetadata, compactMoov, packMoov, unpackMoov, storeMoov, indexTrack, extract, decode, decodeFile, parseExternal, pool, ranges, matching, listFolder, cloudFile };
+        module.exports = { assScaleFor, assFontTable, validateAssFontFiles, assFontNames, assDeclaredFonts, assFontReport, coverageKeys, coverageLabel, trackCoverage, preloadWindows, createRangeScheduler, diskFence, diskScopes, diskDeleteScope, diskCoverage, registerTimeline, timelineWindow, scaleAssDocument, normalizeAssScale, convertAssDocument, exportRanges, collectSrt, collectTrackSamples, srtTime, srtBlock, exportFilename, normalizeStyle, readStyle, captionShadow, captionCss, measureFont, directorySubtitles, listSubtitleFolder, autoMatches, automaticAllowed, readChoices, saveChoice, matchPreference, trackIdentity, validChoice, diskOpen, diskGet, diskPut, diskDrop, diskStats, diskClear, assetKey, windowKey, windowEntries, mergeWindow, convertChinese, cueText, trackDescription, request, readRange, readMoov, parseMetadata, compactMoov, packMoov, unpackMoov, storeMoov, indexTrack, extract, decode, decodeFile, parseExternal, pool, ranges, matching, listFolder, cloudFile };
         return;
     }
     // Module: browser/bootstrap.mjs
@@ -1915,12 +1917,12 @@ function assFontReport(text,localNames){
         const ready=slots.filter(x=>x.assRender?.ready),hasNative=slots.some(x=>x.track&&!x.assRender?.ready);
         const nativeDisabled=ready.length>0&&!hasNative;
         const linked=runtimeState.session.dualEnabled&&viewState.prefs.secondarySync&&runtimeState.session.track&&runtimeState.session.secondary.track;
-        const eligible=slots.some(x=>assEligible(x));
+        const eligible=viewState.prefs.secondaryAssFontScale===null?slots.some(x=>assEligible(x)):assEligible(slot);
         for(const row of runtimeState.host.shadowRoot.querySelectorAll('[data-ass-control]')){
             const kind=row.dataset.assControl;
             const disabled=kind==='native'?nativeDisabled:kind==='position'?!!slot.assRender?.ready&&!linked:kind==='scale'?!eligible:false;
             row.dataset.unavailable=String(disabled);
-            row.title=kind==='native'?(nativeDisabled?'ASS 原始特效使用文件自身的样式':ready.length?'仅影响普通文本字幕':''):kind==='position'&&disabled?'ASS 原始特效使用文件自身的位置':kind==='scale'?'调整所有 ASS 特效字幕的原始字号比例，不改变普通字幕；松开滑块后生效':'';
+            row.title=kind==='native'?(nativeDisabled?'ASS 原始特效使用文件自身的样式':ready.length?'仅影响普通文本字幕':''):kind==='position'&&disabled?'ASS 原始特效使用文件自身的位置':kind==='scale'?'调整'+(viewState.prefs.secondaryAssFontScale===null?'所有':'当前')+' ASS 特效字幕的原始字号比例，不改变普通字幕；松开滑块后生效':'';
             if(row.matches('button,input,select'))row.disabled=disabled;
             for(const el of row.querySelectorAll('input,select,button'))el.disabled=disabled;
             if(kind==='scale')row.hidden=!eligible;
@@ -2020,11 +2022,11 @@ function assFontReport(text,localNames){
     }
     function reconcileAssSlot(s){
         if(!assEligible(s)){disposeAss(s);updateAssStatus();return;}
-        const mode=viewState.prefs.conversion,scale=viewState.prefs.assFontScale;
+        const mode=viewState.prefs.conversion,scale=assScaleFor(viewState.prefs,!!s.owner);
         if(s.assConversionMode!==mode||s.assFontScale!==scale){disposeAss(s);s.assFailure=null;s.assConversionMode=mode;s.assFontScale=scale;}
         if(s.assFailure||s.assRender)return;
         const a={track:s.track,mode,scale,fontRevision:assFontRevision,dead:false,ready:false,frame:0,time:-1,size:''};s.assRender=a;
-        const valid=()=>s.assRender===a&&!a.dead&&s.track===a.track&&a.fontRevision===assFontRevision&&viewState.prefs.conversion===a.mode&&viewState.prefs.assFontScale===a.scale&&assEligible(s);
+        const valid=()=>s.assRender===a&&!a.dead&&s.track===a.track&&a.fontRevision===assFontRevision&&viewState.prefs.conversion===a.mode&&assScaleFor(viewState.prefs,!!s.owner)===a.scale&&assEligible(s);
         const failed=err=>{
             if(!valid())return;
             s.assFailure=(a.stage||assAssetStage)+'：'+String(err?.message||err?.type||err||'ASS 引擎初始化失败');disposeAss(s);log('ASS 原始特效回退：',s.assFailure);updateAssStatus();
@@ -3272,10 +3274,14 @@ function assFontReport(text,localNames){
             seg.append(b);
         }
         row('字幕大小', seg,'native');
-        const scaleControl=node('div','shift position-control'),scaleSlider=node('input'),scaleValue=node('span','position-value',viewState.prefs.assFontScale+'%');
-        scaleSlider.type='range';scaleSlider.min=50;scaleSlider.max=200;scaleSlider.step=5;scaleSlider.value=viewState.prefs.assFontScale;scaleSlider.setAttribute('aria-label','ASS 字号缩放');
+        if(s.owner&&viewState.prefs.assEffects){
+            row('副字幕独立 ASS 字号',toggleControl('副字幕独立 ASS 字号',viewState.prefs.secondaryAssFontScale!==null,'关闭时副字幕跟随主字幕 ASS 字号；独立于位置同步',next=>{viewState.prefs.secondaryAssFontScale=next?viewState.prefs.assFontScale:null;applyStyle(s);render();}));
+        }
+        const scaleKey=s.owner&&viewState.prefs.secondaryAssFontScale!==null?'secondaryAssFontScale':'assFontScale';
+        const scaleControl=node('div','shift position-control'),scaleSlider=node('input'),scaleValue=node('span','position-value',assScaleFor(viewState.prefs,!!s.owner)+'%');
+        scaleSlider.type='range';scaleSlider.min=50;scaleSlider.max=200;scaleSlider.step=5;scaleSlider.value=viewState.prefs[scaleKey];scaleSlider.setAttribute('aria-label','ASS 字号缩放');
         scaleSlider.oninput=()=>{scaleValue.textContent=scaleSlider.value+'%';};
-        scaleSlider.onchange=()=>{viewState.prefs.assFontScale=normalizeAssScale(+scaleSlider.value);scaleValue.textContent=viewState.prefs.assFontScale+'%';applyStyle(s);};
+        scaleSlider.onchange=()=>{viewState.prefs[scaleKey]=normalizeAssScale(+scaleSlider.value);scaleValue.textContent=viewState.prefs[scaleKey]+'%';applyStyle(s);};
         scaleControl.append(scaleSlider,scaleValue);row('ASS 字号缩放',scaleControl,'scale');
         const advanced = button('高级样式 ›', () => navigateSettings('advanced'));
         advanced.dataset.assControl='native';p.append(advanced);
