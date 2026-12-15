@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         夸克网盘网页字幕增强
 // @namespace    local.quark.drive.subtitles
-// @version      0.2.1
-// @description  原播放器内嵌 tx3g 字幕、外挂字幕、网盘字幕选择
+// @version      0.2.2
+// @description  原播放器内嵌 tx3g 字幕、外挂字幕、网盘字幕选择及同目录匹配
 // @match        https://pan.quark.cn/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_registerMenuCommand
@@ -12,654 +12,2457 @@
 // ==/UserScript==
 (() => {
     'use strict';
-    const MiB=1048576, MAX_META=32*MiB, WINDOW=60, MAX_SUB=8*MiB;
-    const assert=(ok,msg)=>{if(!ok)throw Error(msg);};
-    const log=(...a)=>console.log('[夸克字幕]',...a);
-    const cancelled=()=>Error('操作已取消');
-    const validHost=url=>{const u=new URL(url);return u.protocol==='https:'&&(u.hostname==='quark.cn'||u.hostname.endsWith('.quark.cn'));};
+    // ---- 01. Shared limits and transport ----
+    const MiB = 1048576, MAX_META = 32 * MiB, WINDOW = 60, MAX_SUB = 8 * MiB;
+    const assert = (ok, msg) => { if (!ok)
+        throw Error(msg); };
+    const log = (...a) => console.log('[夸克字幕]', ...a);
+    const cancelled = () => Error('操作已取消');
+    const validHost = url => { const u = new URL(url); return u.protocol === 'https:' && (u.hostname === 'quark.cn' || u.hostname.endsWith('.quark.cn')); };
     // Only retry transient transport / HTTP failures, never cancellation or invalid data.
-    const transientStatus=n=>[408,425,429,500,502,503,504].includes(n);
-    function httpError(n,headers=''){
-        const e=Error(`HTTP ${n}`);e.retryable=transientStatus(n);
-        const value=headers?.match(/^retry-after:\s*([^\r\n]+)/im)?.[1]?.trim();
-        if(value){const t=/^\d+$/.test(value)?Number(value)*1000:Date.parse(value)-Date.now();if(Number.isFinite(t))e.retryAfter=Math.max(0,t);}
-        e.httpStatus=n;return e;
+    const transientStatus = n => [408, 425, 429, 500, 502, 503, 504].includes(n);
+    function httpError(n, headers = '') {
+        const e = Error(`HTTP ${n}`);
+        e.retryable = transientStatus(n);
+        const value = headers?.match(/^retry-after:\s*([^\r\n]+)/im)?.[1]?.trim();
+        if (value) {
+            const t = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
+            if (Number.isFinite(t))
+                e.retryAfter = Math.max(0, t);
+        }
+        e.httpStatus = n;
+        return e;
     }
-    function networkError(msg){const e=Error(msg);e.retryable=true;return e;}
-    function waitRetry(ms,signal){return new Promise((resolve,reject)=>{
-        if(signal?.aborted){reject(cancelled());return;}
-        let timer;const abort=()=>{clearTimeout(timer);signal?.removeEventListener('abort',abort);reject(cancelled());};
-        signal?.addEventListener('abort',abort,{once:true});timer=setTimeout(()=>{signal?.removeEventListener('abort',abort);resolve();},ms);
-    });}
-    async function request(url,opts={}){
-        const id=Symbol('request'),max=(opts.method==null||opts.method==='GET'||opts.retryReadOnly===true)?2:0;
-        let retrying=false;
-        try{for(let i=0;;i++){
-            if(opts.signal?.aborted)throw cancelled();
-            try{return await requestOnce(url,opts);}catch(e){
-                if(opts.signal?.aborted)throw cancelled();
-                if(!e.retryable||i>=max)throw e;
-                // Do not violate a long server-requested cooldown by capping it downwards.
-                const delay=Math.max(e.retryAfter||0,(e.httpStatus===429?1500:500)*2**i);
-                if(delay>15000)throw e;
-                retrying=true;opts.onRetry?.(id,{attempt:i+1,max,delay,message:e.message});
-                await waitRetry(delay,opts.signal);
+    function networkError(msg) { const e = Error(msg); e.retryable = true; return e; }
+    function waitRetry(ms, signal) {
+        return new Promise((resolve, reject) => {
+            if (signal?.aborted) {
+                reject(cancelled());
+                return;
             }
-        }}finally{if(retrying)opts.onRetry?.(id,null);}
-    }
-    function requestOnce(url,opts={}) {
-        return new Promise((resolve,reject)=>{
-            assert(validHost(url),'不支持的请求域名');
-            const {signal,limit=MAX_SUB,expectedRange,method='GET',data,headers={}}=opts;
-            if(signal?.aborted)return reject(cancelled());
-            let req,done=false;
-            const settle=(err,val)=>{if(done)return;done=true;signal?.removeEventListener('abort',abort);err?reject(err):resolve(val);};
-            const abort=()=>{settle(cancelled());req?.abort();};
-            signal?.addEventListener('abort',abort,{once:true});
-            const fail=err=>{settle(err instanceof Error?err:Error(err));req?.abort();};
-            try {req=GM_xmlhttpRequest({method,url,data,headers,responseType:'arraybuffer',timeout:25000,
-                onreadystatechange(r){if(r.readyState===2&&r.status>0&&(expectedRange?r.status!==206:r.status<200||r.status>=300))fail(httpError(r.status,r.responseHeaders));},
-                onprogress(r){if(r.loaded>limit)fail('响应超过大小限制');else if(!done)opts.onProgress?.(r.loaded,r.total>0?r.total:null);},
-                onload(r){try{
-                    assert(!r.finalUrl||validHost(r.finalUrl),'响应跳转到非夸克域名');
-                    if(expectedRange?r.status!==206:r.status<200||r.status>=300)throw httpError(r.status,r.responseHeaders);
-                    const bytes=new Uint8Array(r.response);assert(bytes.length<=limit,'响应超过大小限制');
-                    if(expectedRange){const [start,end]=expectedRange;assert(r.status===206,`HTTP ${r.status}`);
-                        const m=r.responseHeaders?.match(/^content-range:\s*bytes\s+(\d+)-(\d+)\/(\d+)\s*$/im);
-                        assert(m&&+m[1]===start&&+m[2]===end&&+m[3]>end,'Content-Range 缺失或不匹配');assert(bytes.length===end-start+1,'Range 长度不符');
-                        const etag=r.responseHeaders?.match(/^etag:\s*([^\r\n]+)/im)?.[1]?.trim()||'';
-                        opts.onRangeInfo?.({etag,total:+m[3]});
-                    }else assert(r.status>=200&&r.status<300,`HTTP ${r.status}`);
-                    settle(null,bytes);
-                }catch(e){settle(e);}},onerror:()=>settle(networkError('网络请求失败')),ontimeout:()=>settle(networkError('请求超时')),onabort:()=>settle(cancelled())});}catch(e){settle(e);}
+            let timer;
+            const abort = () => { clearTimeout(timer); signal?.removeEventListener('abort', abort); reject(cancelled()); };
+            signal?.addEventListener('abort', abort, { once: true });
+            timer = setTimeout(() => { signal?.removeEventListener('abort', abort); resolve(); }, ms);
         });
     }
-    async function readRange(source,start,end,valid=()=>true){
-        assert(valid()&&Number.isSafeInteger(start)&&Number.isSafeInteger(end)&&start>=0&&end>=start,'无效 Range 或播放源已变化');
-        const a=await request(source.url,{headers:{Range:`bytes=${start}-${end}`},expectedRange:[start,end],limit:end-start+1,signal:source.signal,onRetry:source.onRetry,onRangeInfo:info=>{if(source.version){assert(info.etag===source.version.etag&&info.total===source.version.total,'媒体版本已变化，请刷新视频后重试');}source.onRangeInfo?.(info);}});
-        assert(valid(),'播放源已变化');return a;
+    async function request(url, opts = {}) {
+        const id = Symbol('request'), max = (opts.method == null || opts.method === 'GET' || opts.retryReadOnly === true) ? 2 : 0;
+        let retrying = false;
+        try {
+            for (let i = 0;; i++) {
+                if (opts.signal?.aborted)
+                    throw cancelled();
+                try {
+                    return await requestOnce(url, opts);
+                }
+                catch (e) {
+                    if (opts.signal?.aborted)
+                        throw cancelled();
+                    if (!e.retryable || i >= max)
+                        throw e;
+                    // Do not violate a long server-requested cooldown by capping it downwards.
+                    const delay = Math.max(e.retryAfter || 0, (e.httpStatus === 429 ? 1500 : 500) * 2 ** i);
+                    if (delay > 15000)
+                        throw e;
+                    retrying = true;
+                    opts.onRetry?.(id, { attempt: i + 1, max, delay, message: e.message });
+                    await waitRetry(delay, opts.signal);
+                }
+            }
+        }
+        finally {
+            if (retrying)
+                opts.onRetry?.(id, null);
+        }
     }
+    function requestOnce(url, opts = {}) {
+        return new Promise((resolve, reject) => {
+            assert(validHost(url), '不支持的请求域名');
+            const { signal, limit = MAX_SUB, expectedRange, method = 'GET', data, headers = {} } = opts;
+            if (signal?.aborted)
+                return reject(cancelled());
+            let req, done = false;
+            const settle = (err, val) => { if (done)
+                return; done = true; signal?.removeEventListener('abort', abort); err ? reject(err) : resolve(val); };
+            const abort = () => { settle(cancelled()); req?.abort(); };
+            signal?.addEventListener('abort', abort, { once: true });
+            const fail = err => { settle(err instanceof Error ? err : Error(err)); req?.abort(); };
+            try {
+                req = GM_xmlhttpRequest({ method, url, data, headers, responseType: 'arraybuffer', timeout: 25000,
+                    onreadystatechange(r) { if (r.readyState === 2 && r.status > 0 && (expectedRange ? r.status !== 206 : r.status < 200 || r.status >= 300))
+                        fail(httpError(r.status, r.responseHeaders)); },
+                    onprogress(r) { if (r.loaded > limit)
+                        fail('响应超过大小限制');
+                    else if (!done)
+                        opts.onProgress?.(r.loaded, r.total > 0 ? r.total : null); },
+                    onload(r) {
+                        try {
+                            assert(!r.finalUrl || validHost(r.finalUrl), '响应跳转到非夸克域名');
+                            if (expectedRange ? r.status !== 206 : r.status < 200 || r.status >= 300)
+                                throw httpError(r.status, r.responseHeaders);
+                            const bytes = new Uint8Array(r.response);
+                            assert(bytes.length <= limit, '响应超过大小限制');
+                            if (expectedRange) {
+                                const [start, end] = expectedRange;
+                                assert(r.status === 206, `HTTP ${r.status}`);
+                                const m = r.responseHeaders?.match(/^content-range:\s*bytes\s+(\d+)-(\d+)\/(\d+)\s*$/im);
+                                assert(m && +m[1] === start && +m[2] === end && +m[3] > end, 'Content-Range 缺失或不匹配');
+                                assert(bytes.length === end - start + 1, 'Range 长度不符');
+                                const etag = r.responseHeaders?.match(/^etag:\s*([^\r\n]+)/im)?.[1]?.trim() || '';
+                                opts.onRangeInfo?.({ etag, total: +m[3] });
+                            }
+                            else
+                                assert(r.status >= 200 && r.status < 300, `HTTP ${r.status}`);
+                            settle(null, bytes);
+                        }
+                        catch (e) {
+                            settle(e);
+                        }
+                    }, onerror: () => settle(networkError('网络请求失败')), ontimeout: () => settle(networkError('请求超时')), onabort: () => settle(cancelled()) });
+            }
+            catch (e) {
+                settle(e);
+            }
+        });
+    }
+    async function readRange(source, start, end, valid = () => true) {
+        assert(valid() && Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 0 && end >= start, '无效 Range 或播放源已变化');
+        const a = await request(source.url, { headers: { Range: `bytes=${start}-${end}` }, expectedRange: [start, end], limit: end - start + 1, signal: source.signal, onRetry: source.onRetry, onRangeInfo: info => { if (source.version) {
+                assert(info.etag === source.version.etag && info.total === source.version.total, '媒体版本已变化，请刷新视频后重试');
+            } source.onRangeInfo?.(info); } });
+        assert(valid(), '播放源已变化');
+        return a;
+    }
+    // ---- 02. Persistent cache ----
     // Versioned disk cache: no playback URL, credentials or translated cues stored.
-    const DISK_NAME='qds-embedded-cache-v1',DISK_LIMIT=128*MiB,DISK_TTL=30*86400000;
-    let diskPromise=null,diskEpoch=0;
-    function diskOpen(){if(!diskPromise)diskPromise=new Promise((resolve,reject)=>{
-        let req,expired=false;const timer=setTimeout(()=>{expired=true;reject(Error('缓存数据库打开超时'));},1500);
-        try{req=indexedDB.open(DISK_NAME,1);}catch(e){clearTimeout(timer);reject(e);return;}
-        req.onupgradeneeded=()=>{const db=req.result;db.createObjectStore('data');db.createObjectStore('catalog',{keyPath:'key'});};
-        req.onsuccess=()=>{clearTimeout(timer);const db=req.result;if(expired){db.close();return;}db.onversionchange=()=>{db.close();diskPromise=null;};resolve(db);};
-        req.onerror=()=>{clearTimeout(timer);reject(req.error);};req.onblocked=()=>{clearTimeout(timer);expired=true;reject(Error('缓存数据库被占用'));};
-    }).catch(()=>null);return diskPromise;}
-    function idbReq(r){return new Promise((resolve,reject)=>{r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);});}
-    function idbDone(tx){return new Promise((resolve,reject)=>{tx.oncomplete=resolve;tx.onabort=()=>reject(tx.error||Error('缓存事务取消'));tx.onerror=()=>reject(tx.error||Error('缓存事务失败'));});}
+    const DISK_NAME = 'qds-embedded-cache-v1', DISK_LIMIT = 128 * MiB, DISK_TTL = 30 * 86400000;
+    let diskPromise = null, diskEpoch = 0;
+    function diskOpen() {
+        if (!diskPromise)
+            diskPromise = new Promise((resolve, reject) => {
+                let req, expired = false;
+                const timer = setTimeout(() => { expired = true; reject(Error('缓存数据库打开超时')); }, 1500);
+                try {
+                    req = indexedDB.open(DISK_NAME, 1);
+                }
+                catch (e) {
+                    clearTimeout(timer);
+                    reject(e);
+                    return;
+                }
+                req.onupgradeneeded = () => { const db = req.result; db.createObjectStore('data'); db.createObjectStore('catalog', { keyPath: 'key' }); };
+                req.onsuccess = () => { clearTimeout(timer); const db = req.result; if (expired) {
+                    db.close();
+                    return;
+                } db.onversionchange = () => { db.close(); diskPromise = null; }; resolve(db); };
+                req.onerror = () => { clearTimeout(timer); reject(req.error); };
+                req.onblocked = () => { clearTimeout(timer); expired = true; reject(Error('缓存数据库被占用')); };
+            }).catch(() => null);
+        return diskPromise;
+    }
+    function idbReq(r) { return new Promise((resolve, reject) => { r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error); }); }
+    function idbDone(tx) { return new Promise((resolve, reject) => { tx.oncomplete = resolve; tx.onabort = () => reject(tx.error || Error('缓存事务取消')); tx.onerror = () => reject(tx.error || Error('缓存事务失败')); }); }
     // All read/write operations share one transaction so concurrent tabs cannot lose accounting.
-    async function diskRun(mode,fn){const db=await diskOpen();if(!db)return null;let tx,done;
-        try{tx=db.transaction(['data','catalog'],mode);done=idbDone(tx);done.catch(()=>{});const result=await fn(tx.objectStore('data'),tx.objectStore('catalog'));await done;return result;}
-        catch(e){try{tx?.abort();}catch{};return null;}}
-    async function diskGet(key){return diskRun('readwrite',async(data,cat)=>{const meta=await idbReq(cat.get(key));if(!meta)return null;
-        if(Date.now()-meta.at>DISK_TTL){data.delete(key);cat.delete(key);return null;}
-        const value=await idbReq(data.get(key));if(value===undefined){cat.delete(key);return null;}meta.at=Date.now();cat.put(meta);return value;});}
-    async function diskPut(key,value,bytes,epoch=diskEpoch){if(epoch!==diskEpoch||!Number.isSafeInteger(bytes)||bytes<=0||bytes>DISK_LIMIT)return false;
-        return diskRun('readwrite',async(data,cat)=>{if(epoch!==diskEpoch)return false;
-            const entries=await idbReq(cat.getAll());if(epoch!==diskEpoch)return false;let used=bytes;
-            const keep=[];for(const e of entries){if(e.key===key)continue;if(Date.now()-e.at>DISK_TTL){data.delete(e.key);cat.delete(e.key);}else{used+=e.bytes;keep.push(e);}}
-            keep.sort((a,b)=>a.at-b.at);for(const e of keep){if(used<=DISK_LIMIT)break;data.delete(e.key);cat.delete(e.key);used-=e.bytes;}
-            data.put(value,key);cat.put({key,bytes,at:Date.now()});return true;});}
-    async function diskDrop(key){return diskRun('readwrite',async(data,cat)=>{data.delete(key);cat.delete(key);return true;});}
-    async function diskStats(){return diskRun('readwrite',async(data,cat)=>{let bytes=0,count=0;const assets=new Set();for(const e of await idbReq(cat.getAll())){if(Date.now()-e.at>DISK_TTL){data.delete(e.key);cat.delete(e.key);continue;}bytes+=e.bytes;count++;assets.add(e.key.split(':')[0]);}return {bytes,count,assets:assets.size};});}
-    async function diskClear(){diskEpoch++;return diskRun('readwrite',async(data,cat)=>{data.clear();cat.clear();return true;});}
-    async function assetKey(fid,url,version){if(!/^[a-f0-9]{32}$/i.test(fid)||!version||!/^"[^"\r\n]+"$/.test(version.etag)||!Number.isSafeInteger(version.total)||version.total<=0)return null;
-        try{const u=new URL(url);const value=JSON.stringify([fid.toLowerCase(),u.hostname,u.pathname,version.etag,version.total]);const hash=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(value));return [...new Uint8Array(hash)].map(x=>x.toString(16).padStart(2,'0')).join('');}catch{return null;}}
-    function windowKey(asset,id,n){return `${asset}:track:${id}:window:${n}`;}
-    function windowEntries(index,n,raw){const entries=new Map();for(const x of index){if(x.end>n*WINDOW&&x.start<(n+1)*WINDOW){const k=sampleKey(x);if(raw.has(k))entries.set(k,raw.get(k));}}return [...entries];}
-    function mergeWindow(index,n,raw,entries){if(!Array.isArray(entries))return;const allowed=new Set(index.filter(x=>x.end>n*WINDOW&&x.start<(n+1)*WINDOW).map(sampleKey));for(const e of entries)if(Array.isArray(e)&&e.length===2&&allowed.has(e[0])&&typeof e[1]==='string'&&!raw.has(e[0]))raw.set(e[0],e[1]);}
+    async function diskRun(mode, fn) {
+        const db = await diskOpen();
+        if (!db)
+            return null;
+        let tx, done;
+        try {
+            tx = db.transaction(['data', 'catalog'], mode);
+            done = idbDone(tx);
+            done.catch(() => { });
+            const result = await fn(tx.objectStore('data'), tx.objectStore('catalog'));
+            await done;
+            return result;
+        }
+        catch (e) {
+            try {
+                tx?.abort();
+            }
+            catch { }
+            ;
+            return null;
+        }
+    }
+    async function diskGet(key) {
+        return diskRun('readwrite', async (data, cat) => {
+            const meta = await idbReq(cat.get(key));
+            if (!meta)
+                return null;
+            if (Date.now() - meta.at > DISK_TTL) {
+                data.delete(key);
+                cat.delete(key);
+                return null;
+            }
+            const value = await idbReq(data.get(key));
+            if (value === undefined) {
+                cat.delete(key);
+                return null;
+            }
+            meta.at = Date.now();
+            cat.put(meta);
+            return value;
+        });
+    }
+    async function diskPut(key, value, bytes, epoch = diskEpoch) {
+        if (epoch !== diskEpoch || !Number.isSafeInteger(bytes) || bytes <= 0 || bytes > DISK_LIMIT)
+            return false;
+        return diskRun('readwrite', async (data, cat) => {
+            if (epoch !== diskEpoch)
+                return false;
+            const entries = await idbReq(cat.getAll());
+            if (epoch !== diskEpoch)
+                return false;
+            let used = bytes;
+            const keep = [];
+            for (const e of entries) {
+                if (e.key === key)
+                    continue;
+                if (Date.now() - e.at > DISK_TTL) {
+                    data.delete(e.key);
+                    cat.delete(e.key);
+                }
+                else {
+                    used += e.bytes;
+                    keep.push(e);
+                }
+            }
+            keep.sort((a, b) => a.at - b.at);
+            for (const e of keep) {
+                if (used <= DISK_LIMIT)
+                    break;
+                data.delete(e.key);
+                cat.delete(e.key);
+                used -= e.bytes;
+            }
+            data.put(value, key);
+            cat.put({ key, bytes, at: Date.now() });
+            return true;
+        });
+    }
+    async function diskDrop(key) { return diskRun('readwrite', async (data, cat) => { data.delete(key); cat.delete(key); return true; }); }
+    async function diskStats() { return diskRun('readwrite', async (data, cat) => { let bytes = 0, count = 0; const assets = new Set(); for (const e of await idbReq(cat.getAll())) {
+        if (Date.now() - e.at > DISK_TTL) {
+            data.delete(e.key);
+            cat.delete(e.key);
+            continue;
+        }
+        bytes += e.bytes;
+        count++;
+        assets.add(e.key.split(':')[0]);
+    } return { bytes, count, assets: assets.size }; }); }
+    async function diskClear() { diskEpoch++; return diskRun('readwrite', async (data, cat) => { data.clear(); cat.clear(); return true; }); }
+    async function assetKey(fid, url, version) {
+        if (!/^[a-f0-9]{32}$/i.test(fid) || !version || !/^"[^"\r\n]+"$/.test(version.etag) || !Number.isSafeInteger(version.total) || version.total <= 0)
+            return null;
+        try {
+            const u = new URL(url);
+            const value = JSON.stringify([fid.toLowerCase(), u.hostname, u.pathname, version.etag, version.total]);
+            const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+            return [...new Uint8Array(hash)].map(x => x.toString(16).padStart(2, '0')).join('');
+        }
+        catch {
+            return null;
+        }
+    }
+    function windowKey(asset, id, n) { return `${asset}:track:${id}:window:${n}`; }
+    function windowEntries(index, n, raw) { const entries = new Map(); for (const x of index) {
+        if (x.end > n * WINDOW && x.start < (n + 1) * WINDOW) {
+            const k = sampleKey(x);
+            if (raw.has(k))
+                entries.set(k, raw.get(k));
+        }
+    } return [...entries]; }
+    function mergeWindow(index, n, raw, entries) { if (!Array.isArray(entries))
+        return; const allowed = new Set(index.filter(x => x.end > n * WINDOW && x.start < (n + 1) * WINDOW).map(sampleKey)); for (const e of entries)
+        if (Array.isArray(e) && e.length === 2 && allowed.has(e[0]) && typeof e[1] === 'string' && !raw.has(e[0]))
+            raw.set(e[0], e[1]); }
+    // ---- 03. MP4 container and subtitle index ----
     const cc = (v, p) => String.fromCharCode(...new Uint8Array(v.buffer, v.byteOffset + p, 4));
     function uint64(v, p) {
         const n = Number(v.getBigUint64(p));
-        assert(Number.isSafeInteger(n), '64 位整数超出安全范围'); return n;
+        assert(Number.isSafeInteger(n), '64 位整数超出安全范围');
+        return n;
     }
     function int64(v, p) {
         const n = Number(v.getBigInt64(p));
-        assert(Number.isSafeInteger(n), '64 位整数超出安全范围'); return n;
+        assert(Number.isSafeInteger(n), '64 位整数超出安全范围');
+        return n;
     }
     function boxes(v, start, end) {
         const a = [];
         for (let p = start; p + 8 <= end;) {
             let size = v.getUint32(p), h = 8;
             const type = cc(v, p + 4);
-            if (size === 1) { assert(p + 16 <= end, 'Box 头不完整'); size = uint64(v, p + 8); h = 16; }
-            else if (size === 0) size = end - p;
+            if (size === 1) {
+                assert(p + 16 <= end, 'Box 头不完整');
+                size = uint64(v, p + 8);
+                h = 16;
+            }
+            else if (size === 0)
+                size = end - p;
             assert(size >= h && p + size <= end, `Box ${type} 长度异常`);
-            a.push({type, start: p, data: p + h, end: p + size}); p += size;
+            a.push({ type, start: p, data: p + h, end: p + size });
+            p += size;
         }
         return a;
     }
     const children = (v, b) => b ? boxes(v, b.data, b.end) : [];
     const child = (v, b, name) => children(v, b).find(x => x.type === name);
-    function must(v, b, name) { const x = child(v,b,name); assert(x, `缺少 ${name}`); return x; }
+    function must(v, b, name) { const x = child(v, b, name); assert(x, `缺少 ${name}`); return x; }
     function clock(v, b) { return v.getUint32(b.data + (v.getUint8(b.data) === 1 ? 20 : 12)); }
-    async function readMoov(url, valid, onProgress=()=>{}, firstHead=null) {
+    async function readMoov(url, valid, onProgress = () => { }, firstHead = null) {
         let pos = 0;
         for (let i = 0; i < 64; i++) {
-            const head = pos===0&&firstHead?firstHead:await readRange(url,pos,pos+15,valid);
-            const v = new DataView(head.buffer); const type = cc(v,4);
-            let size = v.getUint32(0); if (size === 1) size = uint64(v,8);
+            const head = pos === 0 && firstHead ? firstHead : await readRange(url, pos, pos + 15, valid);
+            const v = new DataView(head.buffer);
+            const type = cc(v, 4);
+            let size = v.getUint32(0);
+            if (size === 1)
+                size = uint64(v, 8);
             assert(size >= 8, `不支持的顶层 Box ${type}`);
             if (type === 'moov') {
                 assert(size <= MAX_META, 'moov 超出 32 MiB 测试限制');
                 // Independent chunks of the same validated source; keep metadata progress monotonic.
-                const a = new Uint8Array(size), chunks=[];
-                const prefix=Math.min(head.length,size);a.set(head.subarray(0,prefix));
-                let received=prefix;onProgress(received,size);
-                for(let p=prefix;p<size;p+=MiB)chunks.push({p,n:Math.min(size-p,MiB)});
-                await pool(chunks,4,async({p,n})=>{
-                    a.set(await readRange(url,pos+p,pos+p+n-1,valid),p);
-                    received+=n;onProgress(received,size);
+                const a = new Uint8Array(size), chunks = [];
+                const prefix = Math.min(head.length, size);
+                a.set(head.subarray(0, prefix));
+                let received = prefix;
+                onProgress(received, size);
+                for (let p = prefix; p < size; p += MiB)
+                    chunks.push({ p, n: Math.min(size - p, MiB) });
+                await pool(chunks, 4, async ({ p, n }) => {
+                    a.set(await readRange(url, pos + p, pos + p + n - 1, valid), p);
+                    received += n;
+                    onProgress(received, size);
                 });
-                return {v:new DataView(a.buffer), size};
+                return { v: new DataView(a.buffer), size };
             }
             pos += size;
         }
         throw new Error('未找到 moov');
     }
     function info(v, trak) {
-        const tkhd=must(v,trak,'tkhd'), mdia=must(v,trak,'mdia');
-        const mdhd=must(v,mdia,'mdhd'), hdlr=must(v,mdia,'hdlr');
-        const id=v.getUint32(tkhd.data+(v.getUint8(tkhd.data)===1?20:12));
-        const lang=v.getUint16(mdhd.data+(v.getUint8(mdhd.data)===1?32:20));
-        const language=String.fromCharCode(((lang>>10)&31)+96,((lang>>5)&31)+96,(lang&31)+96);
-        const stbl=child(v,child(v,mdia,'minf'),'stbl');
-        const stsd=child(v,stbl,'stsd');
-        const codec=stsd && stsd.data+16<=stsd.end ? cc(v,stsd.data+12) : '';
-        return {id,language,codec,handler:cc(v,hdlr.data+8),scale:clock(v,mdhd),stbl,trak};
+        const tkhd = must(v, trak, 'tkhd'), mdia = must(v, trak, 'mdia');
+        const mdhd = must(v, mdia, 'mdhd'), hdlr = must(v, mdia, 'hdlr');
+        const id = v.getUint32(tkhd.data + (v.getUint8(tkhd.data) === 1 ? 20 : 12));
+        const lang = v.getUint16(mdhd.data + (v.getUint8(mdhd.data) === 1 ? 32 : 20));
+        const language = String.fromCharCode(((lang >> 10) & 31) + 96, ((lang >> 5) & 31) + 96, (lang & 31) + 96);
+        const stbl = child(v, child(v, mdia, 'minf'), 'stbl');
+        const stsd = child(v, stbl, 'stsd');
+        const codec = stsd && stsd.data + 16 <= stsd.end ? cc(v, stsd.data + 12) : '';
+        return { id, language, codec, handler: cc(v, hdlr.data + 8), scale: clock(v, mdhd), stbl, trak };
     }
-    function table(v,b,stride) {
-        assert(b.data+8<=b.end,"样本表头不完整");
-        const n=v.getUint32(b.data+4);
-        assert(b.data+8+n*stride<=b.end,'样本表长度异常');
+    function table(v, b, stride) {
+        assert(b.data + 8 <= b.end, "样本表头不完整");
+        const n = v.getUint32(b.data + 4);
+        assert(b.data + 8 + n * stride <= b.end, '样本表长度异常');
         return n;
     }
-    function samples(v,t) {
-        const s=t.stbl, sz=must(v,s,'stsz'), sc=must(v,s,'stsc'), ts=must(v,s,'stts');
-        const co=child(v,s,'co64')||must(v,s,'stco');
-        const fixed=v.getUint32(sz.data+4), n=v.getUint32(sz.data+8);
-        assert(n>0 && n<=200000,'样本数量超出测试限制');
-        assert(fixed || sz.data+12+n*4<=sz.end,'stsz 长度异常');
-        const out=Array.from({length:n},(_,i)=>({size:fixed||v.getUint32(sz.data+12+i*4)}));
-        const nc=table(v,co,co.type==='co64'?8:4), ns=table(v,sc,12);
-        const runs=Array.from({length:ns},(_,i)=>{const p=sc.data+8+i*12; return [v.getUint32(p),v.getUint32(p+4),v.getUint32(p+8)];});
-        assert(runs.length && runs[0][0]===1,'stsc 起始 chunk 异常');
-        let idx=0,ri=0;
-        for(let c=1;c<=nc;c++) {
-            while(ri+1<runs.length && runs[ri+1][0]<=c) ri++;
-            const p=co.data+8+(c-1)*(co.type==='co64'?8:4);
-            let off=co.type==='co64'?uint64(v,p):v.getUint32(p);
-            assert(runs[ri][2]===1,'测试仅支持第一个 sample description');
-            for(let j=0;j<runs[ri][1];j++) {
-                assert(idx<n,'chunk 样本数量异常');out[idx].offset=off;off+=out[idx++].size;
+    function samples(v, t) {
+        const s = t.stbl, sz = must(v, s, 'stsz'), sc = must(v, s, 'stsc'), ts = must(v, s, 'stts');
+        const co = child(v, s, 'co64') || must(v, s, 'stco');
+        const fixed = v.getUint32(sz.data + 4), n = v.getUint32(sz.data + 8);
+        assert(n > 0 && n <= 200000, '样本数量超出测试限制');
+        assert(fixed || sz.data + 12 + n * 4 <= sz.end, 'stsz 长度异常');
+        const out = Array.from({ length: n }, (_, i) => ({ size: fixed || v.getUint32(sz.data + 12 + i * 4) }));
+        const nc = table(v, co, co.type === 'co64' ? 8 : 4), ns = table(v, sc, 12);
+        const runs = Array.from({ length: ns }, (_, i) => { const p = sc.data + 8 + i * 12; return [v.getUint32(p), v.getUint32(p + 4), v.getUint32(p + 8)]; });
+        assert(runs.length && runs[0][0] === 1, 'stsc 起始 chunk 异常');
+        let idx = 0, ri = 0;
+        for (let c = 1; c <= nc; c++) {
+            while (ri + 1 < runs.length && runs[ri + 1][0] <= c)
+                ri++;
+            const p = co.data + 8 + (c - 1) * (co.type === 'co64' ? 8 : 4);
+            let off = co.type === 'co64' ? uint64(v, p) : v.getUint32(p);
+            assert(runs[ri][2] === 1, '测试仅支持第一个 sample description');
+            for (let j = 0; j < runs[ri][1]; j++) {
+                assert(idx < n, 'chunk 样本数量异常');
+                out[idx].offset = off;
+                off += out[idx++].size;
             }
         }
-        assert(idx===n,'chunk 未覆盖所有样本');
-        let dts=0;idx=0;
-        for(let i=0, count=table(v,ts,8);i<count;i++) {
-            const p=ts.data+8+i*8,count=v.getUint32(p),dur=v.getUint32(p+4);
-            for(let j=0;j<count;j++) {assert(idx<n,'stts 样本数量异常');Object.assign(out[idx++],{pts:dts,dur});dts+=dur;}
-        }
-        assert(idx===n,'stts 未覆盖所有样本');
-        const ct=child(v,s,'ctts');
-        if(ct) {
-            idx=0;const signed=v.getUint8(ct.data)===1;
-            for(let i=0, count=table(v,ct,8);i<count;i++) {
-                const p=ct.data+8+i*8,count=v.getUint32(p),delta=signed?v.getInt32(p+4):v.getUint32(p+4);
-                for(let j=0;j<count;j++) {assert(idx<n,'ctts 样本数量异常');out[idx++].pts+=delta;}
+        assert(idx === n, 'chunk 未覆盖所有样本');
+        let dts = 0;
+        idx = 0;
+        for (let i = 0, count = table(v, ts, 8); i < count; i++) {
+            const p = ts.data + 8 + i * 8, count = v.getUint32(p), dur = v.getUint32(p + 4);
+            for (let j = 0; j < count; j++) {
+                assert(idx < n, 'stts 样本数量异常');
+                Object.assign(out[idx++], { pts: dts, dur });
+                dts += dur;
             }
-            assert(idx===n,'ctts 未覆盖所有样本');
+        }
+        assert(idx === n, 'stts 未覆盖所有样本');
+        const ct = child(v, s, 'ctts');
+        if (ct) {
+            idx = 0;
+            const signed = v.getUint8(ct.data) === 1;
+            for (let i = 0, count = table(v, ct, 8); i < count; i++) {
+                const p = ct.data + 8 + i * 8, count = v.getUint32(p), delta = signed ? v.getInt32(p + 4) : v.getUint32(p + 4);
+                for (let j = 0; j < count; j++) {
+                    assert(idx < n, 'ctts 样本数量异常');
+                    out[idx++].pts += delta;
+                }
+            }
+            assert(idx === n, 'ctts 未覆盖所有样本');
         }
         return out;
     }
-    function edits(v,t,movieScale) {
-        const el=child(v,child(v,t.trak,'edts'),'elst');
-        if(!el) return [{at:0,from:0,duration:Infinity}];
-        const ver=v.getUint8(el.data), stride=ver===1?20:12;
-        assert(ver===0||ver===1,'不支持的 elst 版本');
-        let at=0;const result=[];
-        for(let i=0, count=table(v,el,stride);i<count;i++) {
-            const p=el.data+8+i*stride;
-            const dur=(ver===1?uint64(v,p):v.getUint32(p))/movieScale;
-            const media=ver===1?int64(v,p+8):v.getInt32(p+4);
-            const r=p+(ver===1?16:8);
-            assert(v.getInt16(r)===1&&v.getInt16(r+2)===0,'不支持非正常速率 edit list');
-            if(media!==-1) {assert(media>=0,'不支持负媒体时间');result.push({at,from:media/t.scale,duration:dur});}
-            at+=dur;
+    function edits(v, t, movieScale) {
+        const el = child(v, child(v, t.trak, 'edts'), 'elst');
+        if (!el)
+            return [{ at: 0, from: 0, duration: Infinity }];
+        const ver = v.getUint8(el.data), stride = ver === 1 ? 20 : 12;
+        assert(ver === 0 || ver === 1, '不支持的 elst 版本');
+        let at = 0;
+        const result = [];
+        for (let i = 0, count = table(v, el, stride); i < count; i++) {
+            const p = el.data + 8 + i * stride;
+            const dur = (ver === 1 ? uint64(v, p) : v.getUint32(p)) / movieScale;
+            const media = ver === 1 ? int64(v, p + 8) : v.getInt32(p + 4);
+            const r = p + (ver === 1 ? 16 : 8);
+            assert(v.getInt16(r) === 1 && v.getInt16(r + 2) === 0, '不支持非正常速率 edit list');
+            if (media !== -1) {
+                assert(media >= 0, '不支持负媒体时间');
+                result.push({ at, from: media / t.scale, duration: dur });
+            }
+            at += dur;
         }
         return result;
     }
-    function select(v,t,all,movieScale,begin,end) {
-        const list=[];const ed=edits(v,t,movieScale);
-        for(const s of all) {
-            if(s.size<=2||s.dur===0) continue;
-            const a=s.pts/t.scale,b=(s.pts+s.dur)/t.scale;
-            for(const e of ed) {
-                const lo=Math.max(a,e.from),hi=Math.min(b,e.from+e.duration);
-                if(hi<=lo)continue;
-                const start=e.at+lo-e.from,finish=e.at+hi-e.from;
-                if(finish>begin&&start<end)list.push({...s,start,end:finish});
+    function select(v, t, all, movieScale, begin, end) {
+        const list = [];
+        const ed = edits(v, t, movieScale);
+        for (const s of all) {
+            if (s.size <= 2 || s.dur === 0)
+                continue;
+            const a = s.pts / t.scale, b = (s.pts + s.dur) / t.scale;
+            for (const e of ed) {
+                const lo = Math.max(a, e.from), hi = Math.min(b, e.from + e.duration);
+                if (hi <= lo)
+                    continue;
+                const start = e.at + lo - e.from, finish = e.at + hi - e.from;
+                if (finish > begin && start < end)
+                    list.push({ ...s, start, end: finish });
             }
         }
-        return {list,ed};
+        return { list, ed };
     }
     // Merge only bounded gaps. At most 128 KiB of unrelated data per window,
     // 32 KiB per merged request; large video gaps remain separate requests.
     function ranges(list) {
-        const unique=[...new Map(list.map(s=>[`${s.offset}:${s.size}`,s])).values()].sort((a,b)=>a.offset-b.offset);
-        const groups=[];let extra=0;
-        for(const s of unique) {
-            const end=s.offset+s.size-1,g=groups.at(-1);
-            assert(s.size<=65536,'字幕样本过大');
-            const gap=g?Math.max(0,s.offset-g.end-1):0;
-            if(g&&gap<=16384&&extra+gap<=131072&&g.extra+gap<=32768&&Math.max(g.end,end)-g.start+1<=65536) {
-                g.end=Math.max(g.end,end);g.samples.push(s);g.extra+=gap;extra+=gap;
-            }else groups.push({start:s.offset,end,samples:[s],extra:0});
+        const unique = [...new Map(list.map(s => [`${s.offset}:${s.size}`, s])).values()].sort((a, b) => a.offset - b.offset);
+        const groups = [];
+        let extra = 0;
+        for (const s of unique) {
+            const end = s.offset + s.size - 1, g = groups.at(-1);
+            assert(s.size <= 65536, '字幕样本过大');
+            const gap = g ? Math.max(0, s.offset - g.end - 1) : 0;
+            if (g && gap <= 16384 && extra + gap <= 131072 && g.extra + gap <= 32768 && Math.max(g.end, end) - g.start + 1 <= 65536) {
+                g.end = Math.max(g.end, end);
+                g.samples.push(s);
+                g.extra += gap;
+                extra += gap;
+            }
+            else
+                groups.push({ start: s.offset, end, samples: [s], extra: 0 });
         }
         return groups;
     }
     function decode(a) {
-        assert(a.length>=2,'tx3g 数据不完整'); const n=(a[0]<<8)|a[1];assert(n<=a.length-2,'tx3g 文本长度异常');
-        const b=a.subarray(2,2+n);
-        let encoding='utf-8';
-        if(b[0]===0xfe&&b[1]===0xff)encoding='utf-16be';
-        if(b[0]===0xff&&b[1]===0xfe)encoding='utf-16le';
-        return new TextDecoder(encoding).decode(b).replace(/\r\n?/g,'\n');
+        assert(a.length >= 2, 'tx3g 数据不完整');
+        const n = (a[0] << 8) | a[1];
+        assert(n <= a.length - 2, 'tx3g 文本长度异常');
+        const b = a.subarray(2, 2 + n);
+        let encoding = 'utf-8';
+        if (b[0] === 0xfe && b[1] === 0xff)
+            encoding = 'utf-16be';
+        if (b[0] === 0xff && b[1] === 0xfe)
+            encoding = 'utf-16le';
+        return new TextDecoder(encoding).decode(b).replace(/\r\n?/g, '\n');
     }
     function trackDescription(v, t) {
-        const text=(a,b)=>new TextDecoder().decode(new Uint8Array(v.buffer,v.byteOffset+a,Math.max(0,b-a))).replace(/^\uFEFF/,'').replace(/\0+$/,'').trim();
-        const good=x=>x&&x.length<=300&&!/[\u0000-\u001f\ufffd]/.test(x)&&!/^(subtitlehandler|texthandler|subtitle|text|subtitles?|captionhandler|handler)$/i.test(x);
-        const safe=(a,b)=>{try{return boxes(v,a,b);}catch{return [];}};
-        const named=(b)=>{
-            if(b.type==='name')return text(b.data,b.end);
-            if(b.type==='©nam'||b.type==='titl'){
-                if(b.type==='titl'&&b.end-b.data>=6)return text(b.data+6,b.end);
-                const inner=safe(b.data,b.end).find(x=>x.type==='data');
-                if(inner&&inner.data+8<=inner.end)return text(inner.data+8,inner.end);
-                if(b.end-b.data>=4){const n=v.getUint16(b.data);if(n>0&&b.data+4+n<=b.end)return text(b.data+4,b.data+4+n);}
-                return text(b.data,b.end);
+        const text = (a, b) => new TextDecoder().decode(new Uint8Array(v.buffer, v.byteOffset + a, Math.max(0, b - a))).replace(/^\uFEFF/, '').replace(/\0+$/, '').trim();
+        const good = x => x && x.length <= 300 && !/[\u0000-\u001f\ufffd]/.test(x) && !/^(subtitlehandler|texthandler|subtitle|text|subtitles?|captionhandler|handler)$/i.test(x);
+        const safe = (a, b) => { try {
+            return boxes(v, a, b);
+        }
+        catch {
+            return [];
+        } };
+        const named = (b) => {
+            if (b.type === 'name')
+                return text(b.data, b.end);
+            if (b.type === '©nam' || b.type === 'titl') {
+                if (b.type === 'titl' && b.end - b.data >= 6)
+                    return text(b.data + 6, b.end);
+                const inner = safe(b.data, b.end).find(x => x.type === 'data');
+                if (inner && inner.data + 8 <= inner.end)
+                    return text(inner.data + 8, inner.end);
+                if (b.end - b.data >= 4) {
+                    const n = v.getUint16(b.data);
+                    if (n > 0 && b.data + 4 + n <= b.end)
+                        return text(b.data + 4, b.data + 4 + n);
+                }
+                return text(b.data, b.end);
             }
             return '';
         };
-        const findTitle=(list)=>{
-            for(const b of list){const n=named(b);if(good(n))return n;}
-            for(const b of list.filter(b=>b.type==='udta'||b.type==='meta')){
-                const nodes=safe(b.data+(b.type==='meta'?4:0),b.end);
-                if(b.type==='meta'){
-                    const ilst=nodes.find(x=>x.type==='ilst'), keys=nodes.find(x=>x.type==='keys');
-                    if(ilst){const entries=safe(ilst.data,ilst.end);for(const e of entries){const n=named(e);if(good(n))return n;}
-                        if(keys&&keys.data+8<=keys.end){let p=keys.data+8;const count=v.getUint32(keys.data+4);for(let i=1;i<=count&&p+8<=keys.end;i++){const size=v.getUint32(p);if(size<8||p+size>keys.end)break;const k=text(p+8,p+size);if(/(?:^|\.)title$/i.test(k)){const e=entries.find(x=>v.getUint32(x.start+4)===i);const d=e&&safe(e.data,e.end).find(x=>x.type==='data');const n=d&&d.data+8<=d.end?text(d.data+8,d.end):'';if(good(n))return n;}p+=size;}}
+        const findTitle = (list) => {
+            for (const b of list) {
+                const n = named(b);
+                if (good(n))
+                    return n;
+            }
+            for (const b of list.filter(b => b.type === 'udta' || b.type === 'meta')) {
+                const nodes = safe(b.data + (b.type === 'meta' ? 4 : 0), b.end);
+                if (b.type === 'meta') {
+                    const ilst = nodes.find(x => x.type === 'ilst'), keys = nodes.find(x => x.type === 'keys');
+                    if (ilst) {
+                        const entries = safe(ilst.data, ilst.end);
+                        for (const e of entries) {
+                            const n = named(e);
+                            if (good(n))
+                                return n;
+                        }
+                        if (keys && keys.data + 8 <= keys.end) {
+                            let p = keys.data + 8;
+                            const count = v.getUint32(keys.data + 4);
+                            for (let i = 1; i <= count && p + 8 <= keys.end; i++) {
+                                const size = v.getUint32(p);
+                                if (size < 8 || p + size > keys.end)
+                                    break;
+                                const k = text(p + 8, p + size);
+                                if (/(?:^|\.)title$/i.test(k)) {
+                                    const e = entries.find(x => v.getUint32(x.start + 4) === i);
+                                    const d = e && safe(e.data, e.end).find(x => x.type === 'data');
+                                    const n = d && d.data + 8 <= d.end ? text(d.data + 8, d.end) : '';
+                                    if (good(n))
+                                        return n;
+                                }
+                                p += size;
+                            }
+                        }
                     }
                 }
-                const n=findTitle(nodes);if(good(n))return n;
+                const n = findTitle(nodes);
+                if (good(n))
+                    return n;
             }
             return '';
         };
-        const mdia=child(v,t.trak,'mdia'),h=child(v,mdia,'hdlr'),elng=child(v,mdia,'elng');
-        const handler=h&&h.data+24<h.end?text(h.data+24,h.end):'';
-        const title=findTitle(children(v,t.trak));
-        const extended=elng&&elng.data+4<elng.end?text(elng.data+4,elng.end):'';
-        return {name:good(title)?title:good(handler)?handler:'',extendedLanguage:/^[a-zA-Z]{2,8}(?:-[a-zA-Z0-9]{1,8})*$/.test(extended)?extended:''};
+        const mdia = child(v, t.trak, 'mdia'), h = child(v, mdia, 'hdlr'), elng = child(v, mdia, 'elng');
+        const handler = h && h.data + 24 < h.end ? text(h.data + 24, h.end) : '';
+        const title = findTitle(children(v, t.trak));
+        const extended = elng && elng.data + 4 < elng.end ? text(elng.data + 4, elng.end) : '';
+        return { name: good(title) ? title : good(handler) ? handler : '', extendedLanguage: /^[a-zA-Z]{2,8}(?:-[a-zA-Z0-9]{1,8})*$/.test(extended) ? extended : '' };
     }
-    function parseMetadata(v){
-        const moov=boxes(v,0,v.byteLength)[0];assert(moov?.type==='moov','未找到 moov');
-        const movieScale=clock(v,must(v,moov,'mvhd'));assert(movieScale>0,'无效时间基准');
-        const tracks=children(v,moov).filter(b=>b.type==='trak').map(b=>info(v,b)).filter(t=>['sbtl','subt','text','clcp'].includes(t.handler)||['tx3g','wvtt','stpp','text'].includes(t.codec));
-        for(const t of tracks)Object.assign(t,trackDescription(v,t));
-        return {v,movieScale,tracks};
+    function parseMetadata(v) {
+        const moov = boxes(v, 0, v.byteLength)[0];
+        assert(moov?.type === 'moov', '未找到 moov');
+        const movieScale = clock(v, must(v, moov, 'mvhd'));
+        assert(movieScale > 0, '无效时间基准');
+        const tracks = children(v, moov).filter(b => b.type === 'trak').map(b => info(v, b)).filter(t => ['sbtl', 'subt', 'text', 'clcp'].includes(t.handler) || ['tx3g', 'wvtt', 'stpp', 'text'].includes(t.codec));
+        for (const t of tracks)
+            Object.assign(t, trackDescription(v, t));
+        return { v, movieScale, tracks };
     }
     // Store only the movie clock and subtitle track boxes. Chunk offsets in
     // stco/co64 stay absolute to the original media, not this compact index.
-    function compactMoov(meta){
-        const v=meta.v,root=boxes(v,0,v.byteLength)[0];
-        const parts=[must(v,root,'mvhd'),...meta.tracks.map(t=>t.trak)];
-        const size=8+parts.reduce((n,b)=>n+b.end-b.start,0);
-        const buffer=new ArrayBuffer(size),out=new Uint8Array(buffer),view=new DataView(buffer);
-        view.setUint32(0,size);out.set([109,111,111,118],4);
-        let pos=8;for(const b of parts){out.set(new Uint8Array(v.buffer,v.byteOffset+b.start,b.end-b.start),pos);pos+=b.end-b.start;}
+    function compactMoov(meta) {
+        const v = meta.v, root = boxes(v, 0, v.byteLength)[0];
+        const parts = [must(v, root, 'mvhd'), ...meta.tracks.map(t => t.trak)];
+        const size = 8 + parts.reduce((n, b) => n + b.end - b.start, 0);
+        const buffer = new ArrayBuffer(size), out = new Uint8Array(buffer), view = new DataView(buffer);
+        view.setUint32(0, size);
+        out.set([109, 111, 111, 118], 4);
+        let pos = 8;
+        for (const b of parts) {
+            out.set(new Uint8Array(v.buffer, v.byteOffset + b.start, b.end - b.start), pos);
+            pos += b.end - b.start;
+        }
         return buffer;
     }
     // Gzip only the compact subtitle index, never the network media or live cues.
     // Keep legacy raw ArrayBuffers readable and fall back to raw on older browsers.
-    async function packMoov(buffer){
-        if(typeof CompressionStream!=='function'||typeof DecompressionStream!=='function'||buffer.byteLength<1024)return buffer;
-        try{const gzip=await new Response(new Blob([buffer]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer();
-            if(gzip.byteLength+64<buffer.byteLength)return {encoding:'gzip-moov-v1',size:buffer.byteLength,bytes:gzip};
-        }catch(e){log('字幕索引压缩不可用，使用原始索引',e.message);}return buffer;
+    async function packMoov(buffer) {
+        if (typeof CompressionStream !== 'function' || typeof DecompressionStream !== 'function' || buffer.byteLength < 1024)
+            return buffer;
+        try {
+            const gzip = await new Response(new Blob([buffer]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer();
+            if (gzip.byteLength + 64 < buffer.byteLength)
+                return { encoding: 'gzip-moov-v1', size: buffer.byteLength, bytes: gzip };
+        }
+        catch (e) {
+            log('字幕索引压缩不可用，使用原始索引', e.message);
+        }
+        return buffer;
     }
-    async function unpackMoov(value){
-        if(value instanceof ArrayBuffer){assert(value.byteLength<=MAX_META,'缓存索引超过大小限制');return value;}
-        assert(value?.encoding==='gzip-moov-v1'&&value.bytes instanceof ArrayBuffer&&Number.isSafeInteger(value.size)&&value.size>=8&&value.size<=MAX_META,'缓存索引格式异常');
-        const reader=new Blob([value.bytes]).stream().pipeThrough(new DecompressionStream('gzip')).getReader(),out=new Uint8Array(value.size);let pos=0;
-        try{while(true){const {done,value:chunk}=await reader.read();if(done)break;assert(pos+chunk.byteLength<=out.byteLength,'缓存索引解压长度异常');out.set(chunk,pos);pos+=chunk.byteLength;}assert(pos===out.byteLength,'缓存索引解压长度不符');return out.buffer;}
-        finally{try{await reader.cancel();}catch{}reader.releaseLock();}
+    async function unpackMoov(value) {
+        if (value instanceof ArrayBuffer) {
+            assert(value.byteLength <= MAX_META, '缓存索引超过大小限制');
+            return value;
+        }
+        assert(value?.encoding === 'gzip-moov-v1' && value.bytes instanceof ArrayBuffer && Number.isSafeInteger(value.size) && value.size >= 8 && value.size <= MAX_META, '缓存索引格式异常');
+        const reader = new Blob([value.bytes]).stream().pipeThrough(new DecompressionStream('gzip')).getReader(), out = new Uint8Array(value.size);
+        let pos = 0;
+        try {
+            while (true) {
+                const { done, value: chunk } = await reader.read();
+                if (done)
+                    break;
+                assert(pos + chunk.byteLength <= out.byteLength, '缓存索引解压长度异常');
+                out.set(chunk, pos);
+                pos += chunk.byteLength;
+            }
+            assert(pos === out.byteLength, '缓存索引解压长度不符');
+            return out.buffer;
+        }
+        finally {
+            try {
+                await reader.cancel();
+            }
+            catch { }
+            reader.releaseLock();
+        }
     }
-    async function storeMoov(key,buffer,epoch=diskEpoch){
-        if(epoch!==diskEpoch)return false;
-        const value=await packMoov(buffer);
-        return diskPut(key,value,(value instanceof ArrayBuffer?value.byteLength:value.bytes.byteLength)+256,epoch);
+    async function storeMoov(key, buffer, epoch = diskEpoch) {
+        if (epoch !== diskEpoch)
+            return false;
+        const value = await packMoov(buffer);
+        return diskPut(key, value, (value instanceof ArrayBuffer ? value.byteLength : value.bytes.byteLength) + 256, epoch);
     }
-    function indexTrack(meta,t){assert(t.codec==='tx3g'&&t.scale>0,'暂不支持该内嵌编码');return select(meta.v,t,samples(meta.v,t),meta.movieScale,0,Infinity).list.sort((a,b)=>a.start-b.start);}
+    function indexTrack(meta, t) { assert(t.codec === 'tx3g' && t.scale > 0, '暂不支持该内嵌编码'); return select(meta.v, t, samples(meta.v, t), meta.movieScale, 0, Infinity).list.sort((a, b) => a.start - b.start); }
+    // ---- 04. Range extraction and scheduling ----
     // Do not start additional requests after a failed batch; wait for the outstanding
     // requests to settle before the caller can retry the same window.
-    async function pool(items,limit,fn){let next=0,error;const out=[];
-        await Promise.all(Array.from({length:Math.min(items.length,limit)},async()=>{while(!error&&next<items.length){const i=next++;try{out[i]=await fn(items[i]);}catch(e){error??=e;}}}));if(error)throw error;return out;}
-    const sampleKey=s=>`${s.offset}:${s.size}`;
-    function priority(s,at){return s.start<=at&&s.end>at?0:s.start>at?1+s.start-at:1e9+at-s.end;}
-    async function extract(source,index,begin,end,cache,onProgress=()=>{},options={}){
-        const {at=begin,onBatch=()=>{}}=options;
-        const list=index.filter(s=>s.end>begin&&s.start<end),missing=list.filter(s=>!cache.has(sampleKey(s)));
-        const result=items=>items.map(s=>({start:s.start,end:s.end,text:cache.get(sampleKey(s))})).filter(s=>s.text?.trim());
+    async function pool(items, limit, fn) {
+        let next = 0, error;
+        const out = [];
+        await Promise.all(Array.from({ length: Math.min(items.length, limit) }, async () => { while (!error && next < items.length) {
+            const i = next++;
+            try {
+                out[i] = await fn(items[i]);
+            }
+            catch (e) {
+                error ??= e;
+            }
+        } }));
+        if (error)
+            throw error;
+        return out;
+    }
+    const sampleKey = s => `${s.offset}:${s.size}`;
+    function priority(s, at) { return s.start <= at && s.end > at ? 0 : s.start > at ? 1 + s.start - at : 1e9 + at - s.end; }
+    async function extract(source, index, begin, end, cache, onProgress = () => { }, options = {}) {
+        const { at = begin, onBatch = () => { } } = options;
+        const list = index.filter(s => s.end > begin && s.start < end), missing = list.filter(s => !cache.has(sampleKey(s)));
+        const result = items => items.map(s => ({ start: s.start, end: s.end, text: cache.get(sampleKey(s)) })).filter(s => s.text?.trim());
         // The cached entries are available immediately. Keep edit-list duplicates
         // (same byte offset, different presentation time) in the rendered cues.
-        onBatch(result(list.filter(s=>cache.has(sampleKey(s)))));
-        const byKey=new Map();for(const s of missing){const k=sampleKey(s);if(!byKey.has(k))byKey.set(k,[]);byKey.get(k).push(s);}
-        const groups=ranges(missing);for(const g of groups){g.priority=Infinity;for(const s of g.samples)for(const x of byKey.get(sampleKey(s)))g.priority=Math.min(g.priority,priority(x,at));}
-        groups.sort((a,b)=>a.priority-b.priority||a.start-b.start);
-        let done=0;onProgress(0,groups.length);
-        await pool(groups,4,async g=>{
-            const a=await readRange(source,g.start,g.end),decoded=[];
-            for(const s of g.samples)decoded.push([sampleKey(s),decode(a.subarray(s.offset-g.start,s.offset-g.start+s.size))]);
-            for(const [k,text] of decoded)cache.set(k,text);
-            onBatch(result(decoded.flatMap(([k])=>byKey.get(k))));onProgress(++done,groups.length);
+        onBatch(result(list.filter(s => cache.has(sampleKey(s)))));
+        const byKey = new Map();
+        for (const s of missing) {
+            const k = sampleKey(s);
+            if (!byKey.has(k))
+                byKey.set(k, []);
+            byKey.get(k).push(s);
+        }
+        const groups = ranges(missing);
+        for (const g of groups) {
+            g.priority = Infinity;
+            for (const s of g.samples)
+                for (const x of byKey.get(sampleKey(s)))
+                    g.priority = Math.min(g.priority, priority(x, at));
+        }
+        groups.sort((a, b) => a.priority - b.priority || a.start - b.start);
+        let done = 0;
+        onProgress(0, groups.length);
+        await pool(groups, 4, async (g) => {
+            const a = await readRange(source, g.start, g.end), decoded = [];
+            for (const s of g.samples)
+                decoded.push([sampleKey(s), decode(a.subarray(s.offset - g.start, s.offset - g.start + s.size))]);
+            for (const [k, text] of decoded)
+                cache.set(k, text);
+            onBatch(result(decoded.flatMap(([k]) => byKey.get(k))));
+            onProgress(++done, groups.length);
         });
         return result(list);
     }
-    function decodeFile(a,encoding='auto'){
-        if(encoding!=='auto')return new TextDecoder(encoding,{fatal:true}).decode(a);
-        if(a[0]===255&&a[1]===254)return new TextDecoder('utf-16le').decode(a);
-        if(a[0]===254&&a[1]===255)return new TextDecoder('utf-16be').decode(a);
-        try{return new TextDecoder('utf-8',{fatal:true}).decode(a);}catch{return new TextDecoder('gb18030',{fatal:true}).decode(a);}
+    // ---- 05. External subtitle formats ----
+    function decodeFile(a, encoding = 'auto') {
+        if (encoding !== 'auto')
+            return new TextDecoder(encoding, { fatal: true }).decode(a);
+        if (a[0] === 255 && a[1] === 254)
+            return new TextDecoder('utf-16le').decode(a);
+        if (a[0] === 254 && a[1] === 255)
+            return new TextDecoder('utf-16be').decode(a);
+        try {
+            return new TextDecoder('utf-8', { fatal: true }).decode(a);
+        }
+        catch {
+            return new TextDecoder('gb18030', { fatal: true }).decode(a);
+        }
     }
-    function timestamp(s){const m=s.trim().match(/^(?:(\d+):)?(\d{1,2}):(\d{2})(?:[.,](\d{1,3}))?$/);assert(m&&+m[2]<60&&+m[3]<60,'时间格式无效');return (+m[1]||0)*3600+(+m[2])*60+(+m[3])+Number('0.'+(m[4]||'0'));}
-    function parseExternal(text,name){
-        text=text.replace(/^\uFEFF/,'').replace(/\r\n?/g,'\n');const out=[];
-        if(/\.(ass|ssa)$/i.test(name)){
-            let events=false,cols=[];for(const line of text.split('\n')){if(/^\s*\[/.test(line)){events=/^\s*\[Events\]/i.test(line);continue;}if(!events)continue;
-                if(/^Format\s*:/i.test(line)){cols=line.split(':').slice(1).join(':').split(',').map(x=>x.trim().toLowerCase());continue;}
-                if(!/^Dialogue\s*:/i.test(line)||!cols.length)continue;const val=line.slice(line.indexOf(':')+1).trimStart(),parts=val.split(',');const values=parts.slice(0,cols.length-1).concat(parts.slice(cols.length-1).join(','));const get=k=>values[cols.indexOf(k)];
-                if(get('text')==null)continue;const start=timestamp(get('start')),end=timestamp(get('end'));const body=get('text').replace(/\{[^}]*\}/g,'').replace(/\\[Nn]/g,'\n').replace(/\\h/g,' ');if(end>start&&body.trim())out.push({start,end,text:body});}
-        }else{
-            for(const block of text.split(/\n[ \t]*\n/)){const lines=block.split('\n');if(/^(NOTE|STYLE|REGION)(\s|$)/.test(lines[0]))continue;const i=lines.findIndex(l=>l.includes('-->'));if(i<0)continue;const [a,b]=lines[i].split('-->');const start=timestamp(a),end=timestamp(b.trim().split(/\s+/)[0]);const body=lines.slice(i+1).join('\n').replace(/\n+$/,'').replace(/<\/?(?:i|b|u|font|c|v|ruby|rt|lang)(?:[ .][^>]*)?>/gi,'');if(end>start&&body.trim())out.push({start,end,text:body});}
-        }assert(out.length,'未识别到有效字幕');assert(out.length<=50000,'字幕数量超限');return out.sort((a,b)=>a.start-b.start);
+    function timestamp(s) { const m = s.trim().match(/^(?:(\d+):)?(\d{1,2}):(\d{2})(?:[.,](\d{1,3}))?$/); assert(m && +m[2] < 60 && +m[3] < 60, '时间格式无效'); return (+m[1] || 0) * 3600 + (+m[2]) * 60 + (+m[3]) + Number('0.' + (m[4] || '0')); }
+    function parseExternal(text, name) {
+        text = text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+        const out = [];
+        if (/\.(ass|ssa)$/i.test(name)) {
+            let events = false, cols = [];
+            for (const line of text.split('\n')) {
+                if (/^\s*\[/.test(line)) {
+                    events = /^\s*\[Events\]/i.test(line);
+                    continue;
+                }
+                if (!events)
+                    continue;
+                if (/^Format\s*:/i.test(line)) {
+                    cols = line.split(':').slice(1).join(':').split(',').map(x => x.trim().toLowerCase());
+                    continue;
+                }
+                if (!/^Dialogue\s*:/i.test(line) || !cols.length)
+                    continue;
+                const val = line.slice(line.indexOf(':') + 1).trimStart(), parts = val.split(',');
+                const values = parts.slice(0, cols.length - 1).concat(parts.slice(cols.length - 1).join(','));
+                const get = k => values[cols.indexOf(k)];
+                if (get('text') == null)
+                    continue;
+                const start = timestamp(get('start')), end = timestamp(get('end'));
+                const body = get('text').replace(/\{[^}]*\}/g, '').replace(/\\[Nn]/g, '\n').replace(/\\h/g, ' ');
+                if (end > start && body.trim())
+                    out.push({ start, end, text: body });
+            }
+        }
+        else {
+            for (const block of text.split(/\n[ \t]*\n/)) {
+                const lines = block.split('\n');
+                if (/^(NOTE|STYLE|REGION)(\s|$)/.test(lines[0]))
+                    continue;
+                const i = lines.findIndex(l => l.includes('-->'));
+                if (i < 0)
+                    continue;
+                const [a, b] = lines[i].split('-->');
+                const start = timestamp(a), end = timestamp(b.trim().split(/\s+/)[0]);
+                const body = lines.slice(i + 1).join('\n').replace(/\n+$/, '').replace(/<\/?(?:i|b|u|font|c|v|ruby|rt|lang)(?:[ .][^>]*)?>/gi, '');
+                if (end > start && body.trim())
+                    out.push({ start, end, text: body });
+            }
+        }
+        assert(out.length, '未识别到有效字幕');
+        assert(out.length <= 50000, '字幕数量超限');
+        return out.sort((a, b) => a.start - b.start);
     }
-    const API='https://drive-pc.quark.cn/1/clouddrive';
-    async function api(path,params,signal,body,onRetry){const url=new URL(API+path);for(const [k,v] of Object.entries({pr:'ucpro',fr:'pc',uc_param_str:'',...params}))url.searchParams.set(k,v);const bytes=await request(url.href,{signal,method:body?'POST':'GET',data:body?JSON.stringify(body):undefined,headers:body?{'Content-Type':'application/json'}:{},onRetry,retryReadOnly:path==='/file/download'});const j=JSON.parse(new TextDecoder().decode(bytes));assert(j.status===200&&j.data,'网盘接口返回异常');return j;}
-    const supported=name=>/\.(srt|vtt|ass|ssa)$/i.test(name);
-    const currentFid=()=>location.hash.match(/\/video\/([\da-f]{32})(?:[/?#]|$)/i)?.[1]||'';
-    async function listFolder(fid,signal){let out=[];const seen=new Set();for(let page=1;page<=100;page++){const j=await api('/file/sort',{pdir_fid:fid,_page:page,_size:100,_fetch_total:1,_sort:'file_type:asc,file_name:asc'},signal);const a=j.data.list;assert(Array.isArray(a),'目录数据异常');let fresh=0;for(const f of a){if(!seen.has(f.fid)){seen.add(f.fid);out.push(f);fresh++;}}const total=j.metadata?._total??j.data.metadata?._total;if(!a.length||!fresh||(total!=null&&out.length>=Number(total))||(total==null&&a.length<100))return out;if(page===100)throw Error('目录分页超限');}return out;}
-    async function cloudFile(fid,signal,onProgress,onRetry){assert(/^[\da-f]{32}$/i.test(fid),'无效文件 ID');const j=await api('/file/download',{fids:fid},signal,{fids:[fid]},onRetry);const url=j.data[0]?.download_url;assert(url,'未返回字幕下载地址');return request(url,{signal,onProgress,onRetry});}
-    function matching(name,files){const base=name.replace(/\.[^.]+$/,'').toLowerCase();return files.filter(f=>supported(f.file_name)&&[base,base+'.',base+'_',base+'-'].some((x,i)=>i===0?f.file_name.replace(/\.[^.]+$/,'').toLowerCase()===x:f.file_name.toLowerCase().startsWith(x)));}
+    // ---- 06. Quark file service and matching ----
+    const API = 'https://drive-pc.quark.cn/1/clouddrive';
+    async function api(path, params, signal, body, onRetry) { const url = new URL(API + path); for (const [k, v] of Object.entries({ pr: 'ucpro', fr: 'pc', uc_param_str: '', ...params }))
+        url.searchParams.set(k, v); const bytes = await request(url.href, { signal, method: body ? 'POST' : 'GET', data: body ? JSON.stringify(body) : undefined, headers: body ? { 'Content-Type': 'application/json' } : {}, onRetry, retryReadOnly: path === '/file/download' }); const j = JSON.parse(new TextDecoder().decode(bytes)); assert(j.status === 200 && j.data, '网盘接口返回异常'); return j; }
+    const supported = name => /\.(srt|vtt|ass|ssa)$/i.test(name);
+    const currentFid = () => location.hash.match(/\/video\/([\da-f]{32})(?:[/?#]|$)/i)?.[1] || '';
+    async function listFolder(fid, signal) { let out = []; const seen = new Set(); for (let page = 1; page <= 100; page++) {
+        const j = await api('/file/sort', { pdir_fid: fid, _page: page, _size: 100, _fetch_total: 1, _sort: 'file_type:asc,file_name:asc' }, signal);
+        const a = j.data.list;
+        assert(Array.isArray(a), '目录数据异常');
+        let fresh = 0;
+        for (const f of a) {
+            if (!seen.has(f.fid)) {
+                seen.add(f.fid);
+                out.push(f);
+                fresh++;
+            }
+        }
+        const total = j.metadata?._total ?? j.data.metadata?._total;
+        if (!a.length || !fresh || (total != null && out.length >= Number(total)) || (total == null && a.length < 100))
+            return out;
+        if (page === 100)
+            throw Error('目录分页超限');
+    } return out; }
+    // Native Quark toolbar lists every subtitle in the video folder, not just
+    // matching stems. Keep discovery separate from the conservative auto-load rule.
+    function directorySubtitles(files) {
+        const seen = new Set();
+        return files.filter(f => {
+            if (!f || !validFid(f.fid) || seen.has(f.fid) || f.dir || f.file_type === 0 || f.file_type === '0' || typeof f.file_name !== 'string' || !supported(f.file_name) || Number(f.size) > MAX_SUB)
+                return false;
+            seen.add(f.fid);
+            return true;
+        });
+    }
+    async function listSubtitleFolder(fid, signal) {
+        try {
+            const out = [], seen = new Set(), size = 30;
+            for (let page = 1; page <= 100; page++) {
+                const j = await api('/file/sort/extension', { pdir_fid: fid, _page: page, _size: size, _fetch_total: 1, file_ext: 'srt,vtt,ass,ssa' }, signal);
+                const a = j.data.list;
+                assert(Array.isArray(a), '字幕目录数据异常');
+                let fresh = 0;
+                for (const f of a) {
+                    if (f?.fid && !seen.has(f.fid)) {
+                        seen.add(f.fid);
+                        out.push(f);
+                        fresh++;
+                    }
+                }
+                const total = j.metadata?._total ?? j.data.metadata?._total;
+                if (!a.length || (total != null && out.length >= Number(total)) || (total == null && a.length < size))
+                    return directorySubtitles(out);
+                assert(fresh, '字幕目录分页未推进');
+            }
+            throw Error('字幕目录分页超限');
+        }
+        catch (e) {
+            if (signal?.aborted || [401, 403].includes(e.httpStatus)) throw e;
+            // Older service variants may not expose the filtered endpoint.
+            return directorySubtitles(await listFolder(fid, signal));
+        }
+    }
+    async function cloudFile(fid, signal, onProgress, onRetry) { assert(/^[\da-f]{32}$/i.test(fid), '无效文件 ID'); const j = await api('/file/download', { fids: fid }, signal, { fids: [fid] }, onRetry); const url = j.data[0]?.download_url; assert(url, '未返回字幕下载地址'); return request(url, { signal, onProgress, onRetry }); }
+    function matching(name, files) { const base = name.replace(/\.[^.]+$/, '').toLowerCase(); return files.filter(f => supported(f.file_name) && [base, base + '.', base + '_', base + '-'].some((x, i) => i === 0 ? f.file_name.replace(/\.[^.]+$/, '').toLowerCase() === x : f.file_name.toLowerCase().startsWith(x))); }
+    // Automatic matching is stricter than the browser's broad same-name suggestions.
+    const subtitleStem = name => String(name || '').normalize('NFC').replace(/\.[^.]+$/, '').trim().toLowerCase();
+    const subtitleSuffix = /^(?:zh|zho|chi|chs|cht|cn|tw|hk|hans|hant|sc|tc|eng|en|jpn|ja|kor|ko|fra|fre|fr|deu|ger|de|spa|es|rus|ru|ita|it|por|pt|ara|ar|tha|th|vie|vi|ind|id|yue|cmn|ukr|uk|pol|pl|nld|dut|nl|swe|sv|nor|no|dan|da|fin|fi|tur|tr|heb|he|hin|hi|msa|ms|ces|cze|cs|hrv|hr|ron|rum|ro|hun|hu|ell|gre|el|bul|bg|srp|sr|slk|slo|sk|slv|sl|us|gb|br|traditional|simplified|chinese|english|japanese|korean|forced|sdh|cc|signs|songs|default|简体|簡體|繁体|繁體|简中|簡中|繁中|中文|简体中文|簡體中文|繁体中文|繁體中文|中英|双语|雙語|中英双语|中英雙語|英文|英语|英語|日语|日語|韩语|韓語)$/iu;
+    function autoMatches(name, files) {
+        const base = subtitleStem(name);
+        if (!base || !Array.isArray(files))
+            return [];
+        const seen = new Set(), out = [];
+        for (const f of files) {
+            if (!f || !validFid(f.fid) || seen.has(f.fid) || f.dir || f.file_type === 0 || f.file_type === '0' || typeof f.file_name !== 'string' || !supported(f.file_name))
+                continue;
+            const size = Number(f.size);
+            if (Number.isFinite(size) && size > MAX_SUB)
+                continue;
+            const stem = subtitleStem(f.file_name);
+            let exact = stem === base;
+            if (!exact) {
+                if (!stem.startsWith(base) || !/[._ -]/.test(stem.charAt(base.length)))
+                    continue;
+                const suffix = stem.slice(base.length).split(/[._ -]+/).filter(Boolean);
+                if (!suffix.length || !suffix.every(x => subtitleSuffix.test(x)))
+                    continue;
+            }
+            seen.add(f.fid);
+            out.push(f);
+        }
+        return out;
+    }
+    function automaticAllowed(enabled, hasStored, selected, intent) { return enabled && !hasStored && !selected && intent === 0; }
+    // ---- 07. Text conversion ----
     // OpenCC.js is loaded and cached by Tampermonkey through @require.
     // Use standard Traditional Chinese rather than regional vocabulary conversion.
-    const conversionModes=['original','simplified','traditional'];
-    const chineseConverters=new Map();
-    let conversionWarning=false;
-    function convertChinese(text,mode='original'){
-        if(mode==='original'||!conversionModes.includes(mode)||!/\p{Script=Han}/u.test(text))return text;
-        try{
-            let converter=chineseConverters.get(mode);
-            if(!converter){
-                const lib=typeof OpenCC!=='undefined'?OpenCC:globalThis.OpenCC;
-                assert(typeof lib?.Converter==='function','OpenCC.js 未加载');
-                converter=lib.Converter(mode==='simplified'?{from:'t',to:'cn'}:{from:'cn',to:'t'});
-                assert(typeof converter==='function','OpenCC.js 转换器初始化失败');
-                chineseConverters.set(mode,converter);
+    const conversionModes = ['original', 'simplified', 'traditional'];
+    const chineseConverters = new Map();
+    let conversionWarning = false;
+    function convertChinese(text, mode = 'original') {
+        if (mode === 'original' || !conversionModes.includes(mode) || !/\p{Script=Han}/u.test(text))
+            return text;
+        try {
+            let converter = chineseConverters.get(mode);
+            if (!converter) {
+                const lib = typeof OpenCC !== 'undefined' ? OpenCC : globalThis.OpenCC;
+                assert(typeof lib?.Converter === 'function', 'OpenCC.js 未加载');
+                converter = lib.Converter(mode === 'simplified' ? { from: 't', to: 'cn' } : { from: 'cn', to: 't' });
+                assert(typeof converter === 'function', 'OpenCC.js 转换器初始化失败');
+                chineseConverters.set(mode, converter);
             }
             return converter(text);
-        }catch(e){
-            if(!conversionWarning){conversionWarning=true;console.warn('[夸克字幕] 繁简转换不可用，保留原文',e);}
+        }
+        catch (e) {
+            if (!conversionWarning) {
+                conversionWarning = true;
+                console.warn('[夸克字幕] 繁简转换不可用，保留原文', e);
+            }
             return text;
         }
     }
-    const cueText=(text,mode)=>convertChinese(text,mode).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+    const cueText = (text, mode) => convertChinese(text, mode).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    // ---- 08. Per-video choice persistence ----
     // Per-video choices are separate from the media cache and subtitle styling.
-    const PREF_KEY='qds-subtitle-choice-v1', PREF_LIMIT=500;
-    const validFid=id=>typeof id==='string'&&/^[a-f0-9]{32}$/i.test(id);
-    const trackIdentity=t=>({id:t.id,language:String(t.extendedLanguage||t.language||'und').toLowerCase(),name:String(t.name||'').trim().slice(0,300),codec:t.codec});
-    function validChoice(x){
-        if(!x||typeof x!=='object')return false;
-        if(x.kind==='off'||x.kind==='local')return true;
-        if(x.kind==='cloud')return validFid(x.fid)&&typeof x.name==='string'&&x.name.length<=1000&&supported(x.name);
-        const t=x.track;return x.kind==='embedded'&&Number.isSafeInteger(t?.id)&&t.id>0&&typeof t.language==='string'&&/^[a-z0-9-]{1,35}$/i.test(t.language)&&typeof t.name==='string'&&t.name.length<=300&&t.codec==='tx3g';
+    const PREF_KEY = 'qds-subtitle-choice-v1', PREF_LIMIT = 500;
+    const validFid = id => typeof id === 'string' && /^[a-f0-9]{32}$/i.test(id);
+    const trackIdentity = t => ({ id: t.id, language: String(t.extendedLanguage || t.language || 'und').toLowerCase(), name: String(t.name || '').trim().slice(0, 300), codec: t.codec });
+    function validChoice(x) {
+        if (!x || typeof x !== 'object')
+            return false;
+        if (x.kind === 'off' || x.kind === 'local')
+            return true;
+        if (x.kind === 'cloud')
+            return validFid(x.fid) && typeof x.name === 'string' && x.name.length <= 1000 && supported(x.name);
+        const t = x.track;
+        return x.kind === 'embedded' && Number.isSafeInteger(t?.id) && t.id > 0 && typeof t.language === 'string' && /^[a-z0-9-]{1,35}$/i.test(t.language) && typeof t.name === 'string' && t.name.length <= 300 && t.codec === 'tx3g';
     }
-    function readChoices(storage){const out={enabled:true,videos:{}};
-        try{const x=JSON.parse(storage.getItem(PREF_KEY)||'{}');if(typeof x.enabled==='boolean')out.enabled=x.enabled;
-            for(const [fid,v] of Object.entries(x.videos||{}).filter(([id,v])=>validFid(id)&&validChoice(v)&&Number.isFinite(v.at)).sort((a,b)=>b[1].at-a[1].at).slice(0,PREF_LIMIT))out.videos[fid]=v;
-        }catch{}return out;}
-    function saveChoice(db,fid,choice,at=Date.now()){
-        if(!db.enabled||!validFid(fid)||!validChoice(choice))return false;
-        db.videos[fid]={...choice,at};
-        db.videos=Object.fromEntries(Object.entries(db.videos).sort((a,b)=>b[1].at-a[1].at).slice(0,PREF_LIMIT));return true;
+    function readChoices(storage) {
+        const out = { enabled: true, videos: {} };
+        try {
+            const x = JSON.parse(storage.getItem(PREF_KEY) || '{}');
+            if (typeof x.enabled === 'boolean')
+                out.enabled = x.enabled;
+            for (const [fid, v] of Object.entries(x.videos || {}).filter(([id, v]) => validFid(id) && validChoice(v) && Number.isFinite(v.at)).sort((a, b) => b[1].at - a[1].at).slice(0, PREF_LIMIT))
+                out.videos[fid] = v;
+        }
+        catch { }
+        return out;
     }
-    function matchPreference(tracks,choice,sameVideo=false){
+    function saveChoice(db, fid, choice, at = Date.now()) {
+        if (!db.enabled || !validFid(fid) || !validChoice(choice))
+            return false;
+        db.videos[fid] = { ...choice, at };
+        db.videos = Object.fromEntries(Object.entries(db.videos).sort((a, b) => b[1].at - a[1].at).slice(0, PREF_LIMIT));
+        return true;
+    }
+    function matchPreference(tracks, choice, sameVideo = false) {
         // Track identities are meaningful only within the same video.
-        if(!sameVideo||!validChoice(choice)||choice.kind!=='embedded')return null;
-        const wanted=choice.track,eligible=tracks.filter(t=>t.codec==='tx3g'),describe=t=>trackIdentity(t);
-        const language=t=>describe(t).language===wanted.language;
-        const name=t=>describe(t).name.toLowerCase()===wanted.name.toLowerCase();
-        const exact=eligible.find(t=>t.id===wanted.id&&language(t)&&name(t));if(exact)return exact;
-        if(wanted.language==='und'&&!wanted.name)return null;
-        const matchingLanguage=eligible.filter(language);
-        if(wanted.name){const named=matchingLanguage.filter(name);if(named.length===1)return named[0];if(named.length>1)return null;}
-        if(matchingLanguage.length===1&&(!wanted.name||name(matchingLanguage[0])))return matchingLanguage[0];
+        if (!sameVideo || !validChoice(choice) || choice.kind !== 'embedded')
+            return null;
+        const wanted = choice.track, eligible = tracks.filter(t => t.codec === 'tx3g'), describe = t => trackIdentity(t);
+        const language = t => describe(t).language === wanted.language;
+        const name = t => describe(t).name.toLowerCase() === wanted.name.toLowerCase();
+        const exact = eligible.find(t => t.id === wanted.id && language(t) && name(t));
+        if (exact)
+            return exact;
+        if (wanted.language === 'und' && !wanted.name)
+            return null;
+        const matchingLanguage = eligible.filter(language);
+        if (wanted.name) {
+            const named = matchingLanguage.filter(name);
+            if (named.length === 1)
+                return named[0];
+            if (named.length > 1)
+                return null;
+        }
+        if (matchingLanguage.length === 1 && (!wanted.name || name(matchingLanguage[0])))
+            return matchingLanguage[0];
         return null;
     }
     // Node test harness imports the exact shipped implementation, not a copy.
-    if(typeof module==='object'&&module.exports){module.exports={readChoices,saveChoice,matchPreference,trackIdentity,validChoice,diskOpen,diskGet,diskPut,diskDrop,diskStats,diskClear,assetKey,windowKey,windowEntries,mergeWindow,convertChinese,cueText,trackDescription,request,readRange,readMoov,parseMetadata,compactMoov,packMoov,unpackMoov,storeMoov,indexTrack,extract,decode,decodeFile,parseExternal,pool,ranges,matching,listFolder,cloudFile};return;}
-    let session=null,host=null,open=false,closeTimer=0,panelHideTimer=0,subHideTimer=0;
-    let choices=readChoices({getItem:k=>localStorage.getItem(k)});
-    function persistChoices(){try{localStorage.setItem(PREF_KEY,JSON.stringify(choices));}catch(e){log('字幕偏好无法保存',e.message);}}
-    // Rewrite legacy records once so the removed global preference is not retained.
-    try{const raw=localStorage.getItem(PREF_KEY);if(raw&&Object.hasOwn(JSON.parse(raw)||{},'preferred'))persistChoices();}catch{}
-    function remember(s,choice){if(active(s)&&saveChoice(choices,s.fid,choice))persistChoices();}
-    function closeByUser(s){stopSelection(s);remember(s,{kind:'off'});status(s,'字幕已关闭');}
-    async function restoreChoice(s,choice=null,sameVideo=false){
-        if(!active(s)||!validFid(s.fid)||!validHostSafe(s.url)||(!sameVideo&&!choices.enabled))return;
-        const stored=choices.videos[s.fid];const selected=choice||(choices.enabled?stored:null);
-        if(!selected||selected.kind==='off'||selected.kind==='local')return;
-        const exact=!!choice||!!stored, intent=s.intent, epoch=choiceEpoch;
-        if(selected.kind==='cloud'){if(exact&&validChoice(selected)&&active(s)&&s.intent===intent&&epoch===choiceEpoch)void loadCloud(s,{fid:selected.fid,file_name:selected.name},false);return;}
-        if(selected.kind!=='embedded')return;
-        try{const m=await metadata(s);if(!active(s)||s.intent!==intent||s.selection||epoch!==choiceEpoch||(!sameVideo&&!choices.enabled))return;
-            const t=matchPreference(m.tracks,selected,exact);if(t)await embedded(s,t.id,false);
-        }catch{} // The existing metadata error/status and manual retry UI remain available.
+    if (typeof module === 'object' && module.exports) {
+        module.exports = { directorySubtitles, listSubtitleFolder, autoMatches, automaticAllowed, readChoices, saveChoice, matchPreference, trackIdentity, validChoice, diskOpen, diskGet, diskPut, diskDrop, diskStats, diskClear, assetKey, windowKey, windowEntries, mergeWindow, convertChinese, cueText, trackDescription, request, readRange, readMoov, parseMetadata, compactMoov, packMoov, unpackMoov, storeMoov, indexTrack, extract, decode, decodeFile, parseExternal, pool, ranges, matching, listFolder, cloudFile };
+        return;
     }
-    let choiceEpoch=0;
-    const labels=new Intl.DisplayNames(['zh-CN'],{type:'language',fallback:'code'});
-    function langName(l){try{return l==='und'?'未知语言':labels.of(l)||l;}catch{return l||'未知语言';}}
-    function title(t){const language=langName(t.extendedLanguage||t.language);return t.name&&t.name.toLowerCase()!==language.toLowerCase()?`${language}（${t.name}）`:language;}
-    const src=v=>v?.currentSrc||v?.src||'';
-    function chooseVideo(){const fs=document.fullscreenElement;return [...document.querySelectorAll('video')].filter(v=>{const r=v.getBoundingClientRect();return r.width>80&&r.height>60&&(!fs||fs===v||fs.contains(v));}).sort((a,b)=>{const score=v=>v.clientWidth*v.clientHeight*(v.paused?1:2);return score(b)-score(a);})[0]||null;}
-    function active(s){return session===s&&!s.life.signal.aborted&&s.video.isConnected&&src(s.video)===s.url&&currentFid()===s.fid;}
-    function ensure(s){assert(active(s),'播放源已变化');}
-    function status(s,msg){if(active(s)){s.status=msg;if(menuPage!=='settings'||cloudOpen)render();}}
-    // One progress owner per operation; stale callbacks cannot replace a newer operation.
-    function progressStart(s,key,label,kind=key==='metadata'?'embedded':'external'){const token={label,done:0,total:null,kind};s.progress??=new Map();s.progress.set(key,token);showProgress(s);return token;}
-    function progressUpdate(s,key,token,label,done,total){if(!active(s)||s.progress?.get(key)!==token)return;Object.assign(token,{label,done,total});showProgress(s);}
-    function progressRetry(s,key,token,id,event){if(!token||!active(s)||s.progress?.get(key)!==token)return;token.retries??=new Map();if(event)token.retries.set(id,event);else token.retries.delete(id);showProgress(s);}
-    function progressEnd(s,key,token){if(s.progress?.get(key)!==token)return;s.progress.delete(key);showProgress(s);}
-    function showProgress(s){if(session!==s||!host)return;
-        const tasks=[...s.progress?.values()||[]];
-        for(const kind of ['embedded','external']){
-            const item=host.shadowRoot.querySelector(`.parent[data-kind="${kind}"]`);if(!item)continue;
-            const small=item.querySelector('small'),task=tasks.filter(t=>t.kind===kind).at(-1);
-            if(!task){const failure=kind==='embedded'?(s.metaError||s.failedWindows?.size):s.cloudRetry;
-                small.textContent=failure?'加载失败 ›':item.dataset.value?item.dataset.value+' ›':'›';item.removeAttribute('data-loading');if(failure)item.title='加载失败，可在二级菜单重试';else item.removeAttribute('title');continue;}
-            const known=Number.isFinite(task.total)&&task.total>0,pct=known?Math.max(0,Math.min(100,Math.floor(task.done/task.total*100))):null;
-            const segment=task.label.match(/（(\d+\/\d+) 段）/);
-            const stage=task.label.includes('索引')?'检测':'加载';
-            const retry=[...task.retries?.values()||[]].sort((a,b)=>b.attempt-a.attempt)[0];
-            small.textContent=retry?`重试 ${retry.attempt}/${retry.max}${known?' '+pct+'%':''} ›`:(segment?segment[1]+' ':stage+' ')+(known?pct+'%':'中…')+' ›';
-            item.dataset.loading='true';item.title=task.label+(known?` ${pct}%`:'')+(retry?` · ${retry.message}，重试 ${retry.attempt}/${retry.max}`:'');
+    // ---- 09. Browser controller and lifecycle ----
+    // DOM ownership is shared across userscript sandboxes. Recognize Quark's
+    // native toolbar by its HAR-confirmed CSS module classes, never by label alone.
+    const instanceRoot = document.documentElement;
+    const instanceAttr = 'data-qds-controller-active';
+    if (instanceRoot.hasAttribute(instanceAttr))
+        return;
+    instanceRoot.setAttribute(instanceAttr, '');
+    const HOST_ID = 'quark-subtitles-menu';
+    const HOST_SELECTOR = `[id="${HOST_ID}"]`;
+    let session = null, host = null;
+    let open = false, closeTimer = 0, panelHideTimer = 0, subHideTimer = 0;
+    const videoTracks = new WeakMap();
+    let controller = null;
+    function removeDuplicateHosts(root = document) {
+        if (root.nodeType === 1 && root.matches(HOST_SELECTOR) && root !== host) {
+            root.remove();
+            return;
+        }
+        for (const el of root.querySelectorAll?.(HOST_SELECTOR) || []) {
+            if (el !== host)
+                el.remove();
         }
     }
-    function stopSelection(s){s.progress?.delete('selection');showProgress(s);s.intent++;s.job?.abort();s.job=null;s.task=null;s.selection=null;s.failedWindows=new Map();s.cloudRetry=null;s.ready=new Set();s.queued=null;s.externalCues=null;clearTrack(s);}
-    function clearTrack(s){if(s.track){s.track.mode='hidden';for(const cue of Array.from(s.track.cues||[]))s.track.removeCue(cue);s.track.mode='disabled';s.track=null;s.cueOriginal?.clear();}for(const [t,mode] of s.previous){if(t.mode==='disabled')t.mode=mode;}s.previous.clear();}
-    function activate(s,key,label,language){stopSelection(s);s.job=new AbortController();s.selection=key;s.ready=new Set();
-        for(const t of Array.from(s.video.textTracks||[])){if(t.mode==='showing'){s.previous.set(t,t.mode);t.mode='disabled';}}
+    // Track ownership survives source/quality changes on the same HTMLVideoElement.
+    // TextTrack has no removal API; reusing ours prevents accumulation on SPA playback.
+    function ownedTracks(video) {
+        if (!videoTracks.has(video))
+            videoTracks.set(video, new Map());
+        return videoTracks.get(video);
+    }
+    let choices = readChoices({ getItem: k => localStorage.getItem(k) });
+    function persistChoices() { try {
+        localStorage.setItem(PREF_KEY, JSON.stringify(choices));
+    }
+    catch (e) {
+        log('字幕偏好无法保存', e.message);
+    } }
+    // Rewrite legacy records once so the removed global preference is not retained.
+    try {
+        const raw = localStorage.getItem(PREF_KEY);
+        if (raw && Object.hasOwn(JSON.parse(raw) || {}, 'preferred'))
+            persistChoices();
+    }
+    catch { }
+    function remember(s, choice) { if (active(s) && saveChoice(choices, s.fid, choice))
+        persistChoices(); }
+    function closeByUser(s) { if (session !== s)
+        return; s.localImport?.abort(); cancelAuto(s); stopSelection(s); if (s.awaitingSource) {
+        if (saveChoice(choices, s.fid, { kind: 'off' }))
+            persistChoices();
+    }
+    else
+        remember(s, { kind: 'off' }); status(s, '字幕已关闭'); }
+    async function restoreChoice(s, choice = null, sameVideo = false) {
+        if (!active(s) || !validFid(s.fid) || !validHostSafe(s.url) || (!sameVideo && !choices.enabled))
+            return;
+        const stored = choices.videos[s.fid];
+        const selected = choice || (choices.enabled ? stored : null);
+        if (!selected || selected.kind === 'off' || selected.kind === 'local')
+            return;
+        const exact = !!choice || !!stored, intent = s.intent, epoch = choiceEpoch;
+        if (selected.kind === 'cloud') {
+            if (exact && validChoice(selected) && active(s) && s.intent === intent && epoch === choiceEpoch)
+                void loadCloud(s, { fid: selected.fid, file_name: selected.name }, false);
+            return;
+        }
+        if (selected.kind !== 'embedded')
+            return;
+        try {
+            const m = await metadata(s);
+            if (!active(s) || s.intent !== intent || s.selection || epoch !== choiceEpoch || (!sameVideo && !choices.enabled))
+                return;
+            const t = matchPreference(m.tracks, selected, exact);
+            if (t)
+                await embedded(s, t.id, false);
+        }
+        catch { } // The existing metadata error/status and manual retry UI remain available.
+    }
+    let choiceEpoch = 0;
+    function cancelAuto(s) { if (!s)
+        return; s.autoCancelled = true; s.autoJob?.abort(); if (s.autoDownload && s.job === s.autoDownload)
+        s.autoDownload.abort(); }
+    async function ensureDirectorySubtitles(s, retry = false) {
+        if (!active(s) || !validFid(s.fid)) return [];
+        if (s.directoryCandidates !== null) return s.directoryCandidates;
+        if (s.directoryPromise) return s.directoryPromise;
+        if (s.directoryError && !retry) throw Error(s.directoryError);
+        s.directoryError = null;
+        const token = progressStart(s, 'directory', '正在查找同目录字幕…', 'external');
+        s.directoryPromise = (async () => {
+            try {
+                const info = s.fileInfo || (await api('/file/info', { fid: s.fid, _fetch_full_path: 0 }, s.life.signal)).data;
+                ensure(s);
+                const parent = String(info?.pdir_fid ?? '');
+                assert(typeof info?.file_name === 'string' && (parent === '0' || validFid(parent)), '无法获取视频所在目录');
+                s.fileInfo = info;
+                const files = await listSubtitleFolder(parent, s.life.signal);
+                ensure(s);
+                s.directoryCandidates = files;
+                s.autoCandidates = autoMatches(info.file_name, files);
+                return files;
+            }
+            catch (e) {
+                if (active(s)) s.directoryError = e.message;
+                throw e;
+            }
+            finally {
+                s.directoryPromise = null;
+                progressEnd(s, 'directory', token);
+                if (active(s) && menuPage === 'external') render();
+            }
+        })();
+        return s.directoryPromise;
+    }
+    async function autoFind(s) {
+        if (!active(s) || s.autoStarted || s.autoCancelled || !validFid(s.fid) || !validHostSafe(s.url) || !automaticAllowed(prefs.autoMatch, choices.enabled && !!choices.videos[s.fid], s.selection, s.intent))
+            return;
+        s.autoStarted = true;
+        const ac = new AbortController();
+        s.autoJob = ac;
+        const intent = s.intent;
+        const valid = () => active(s) && s.autoJob === ac && !ac.signal.aborted && !s.autoCancelled && prefs.autoMatch && s.intent === intent && !s.selection && !(choices.enabled && choices.videos[s.fid]);
+        try {
+            await ensureDirectorySubtitles(s);
+            if (!valid()) return;
+            if (s.autoCandidates.length === 1)
+                await loadCloud(s, s.autoCandidates[0], false, true);
+        }
+        catch (e) {
+            if (valid()) log('自动匹配外挂字幕失败', e.message);
+        }
+        finally {
+            s.autoFinished = true;
+            if (s.autoJob === ac)
+                s.autoJob = null;
+        }
+    }
+    function startChoice(s) { if (choices.enabled && choices.videos[s.fid])
+        void restoreChoice(s);
+    else
+        void autoFind(s); }
+    const labels = new Intl.DisplayNames(['zh-CN'], { type: 'language', fallback: 'code' });
+    function langName(l) { try {
+        return l === 'und' ? '未知语言' : labels.of(l) || l;
+    }
+    catch {
+        return l || '未知语言';
+    } }
+    function title(t) { const language = langName(t.extendedLanguage || t.language); return t.name && t.name.toLowerCase() !== language.toLowerCase() ? `${language}（${t.name}）` : language; }
+    const src = v => v?.currentSrc || v?.src || '';
+    function chooseVideo() { const fs = document.fullscreenElement; return [...document.querySelectorAll('video')].filter(v => { const r = v.getBoundingClientRect(); return r.width > 80 && r.height > 60 && (!fs || fs === v || fs.contains(v)); }).sort((a, b) => { const score = v => v.clientWidth * v.clientHeight * (v.paused ? 1 : 2); return score(b) - score(a); })[0] || null; }
+    function active(s) { return !!s && session === s && !s.awaitingSource && !s.life.signal.aborted && s.video.isConnected && src(s.video) === s.url && currentFid() === s.fid; }
+    function ensure(s) { assert(active(s), '播放源已变化'); }
+    function status(s, msg) { if (active(s)) {
+        s.status = msg;
+        if (menuPage !== 'settings' || cloudOpen)
+            render();
+    } }
+    // One progress owner per operation; stale callbacks cannot replace a newer operation.
+    // ---- 10. Operation progress ----
+    function progressStart(s, key, label, kind = key === 'metadata' ? 'embedded' : 'external') { const token = { label, done: 0, total: null, kind }; s.progress ??= new Map(); s.progress.set(key, token); showProgress(s); return token; }
+    function progressUpdate(s, key, token, label, done, total) { if (!active(s) || s.progress?.get(key) !== token)
+        return; Object.assign(token, { label, done, total }); showProgress(s); }
+    function progressRetry(s, key, token, id, event) { if (!token || !active(s) || s.progress?.get(key) !== token)
+        return; token.retries ??= new Map(); if (event)
+        token.retries.set(id, event);
+    else
+        token.retries.delete(id); showProgress(s); }
+    function progressEnd(s, key, token) { if (s.progress?.get(key) !== token)
+        return; s.progress.delete(key); showProgress(s); }
+    function showProgress(s) {
+        if (session !== s || !host)
+            return;
+        const tasks = [...s.progress?.values() || []];
+        for (const kind of ['embedded', 'external']) {
+            const item = host.shadowRoot.querySelector(`.parent[data-kind="${kind}"]`);
+            if (!item)
+                continue;
+            const small = item.querySelector('small'), task = tasks.filter(t => t.kind === kind).at(-1);
+            if (!task) {
+                const failure = kind === 'embedded' ? (s.metaError || s.failedWindows?.size) : s.cloudRetry;
+                small.textContent = failure ? '加载失败 ›' : item.dataset.value ? item.dataset.value + ' ›' : '›';
+                item.removeAttribute('data-loading');
+                if (failure)
+                    item.title = '加载失败，可在二级菜单重试';
+                else
+                    item.removeAttribute('title');
+                continue;
+            }
+            const known = Number.isFinite(task.total) && task.total > 0, pct = known ? Math.max(0, Math.min(100, Math.floor(task.done / task.total * 100))) : null;
+            const segment = task.label.match(/（(\d+\/\d+) 段）/);
+            const stage = task.label.includes('索引') ? '检测' : '加载';
+            const retry = [...task.retries?.values() || []].sort((a, b) => b.attempt - a.attempt)[0];
+            small.textContent = retry ? `重试 ${retry.attempt}/${retry.max}${known ? ' ' + pct + '%' : ''} ›` : (segment ? segment[1] + ' ' : stage + ' ') + (known ? pct + '%' : '中…') + ' ›';
+            item.dataset.loading = 'true';
+            item.title = task.label + (known ? ` ${pct}%` : '') + (retry ? ` · ${retry.message}，重试 ${retry.attempt}/${retry.max}` : '');
+        }
+    }
+    // ---- 11. Subtitle selection and rendering ----
+    function stopSelection(s) {
+        s.intent++;
+        s.job?.abort();
+        s.windowAbort?.abort();
+        s.job = null;
+        s.task = null;
+        s.windowAbort = null;
+        s.loading = null;
+        s.progress.delete('selection');
+        s.selection = null;
+        s.failedWindows.clear();
+        s.cloudRetry = null;
+        s.ready.clear();
+        s.queued = null;
+        s.externalCues = null;
+        clearTrack(s);
+        showProgress(s);
+    }
+    function clearTrack(s) { if (s.track) {
+        s.track.mode = 'hidden';
+        for (const cue of Array.from(s.track.cues || []))
+            s.track.removeCue(cue);
+        s.track.mode = 'disabled';
+        s.track = null;
+        s.cueOriginal?.clear();
+    } for (const [t, mode] of s.previous) {
+        if (t.mode === 'disabled')
+            t.mode = mode;
+    } s.previous.clear(); s.video.removeAttribute('data-qds-styled'); }
+    function activate(s, key, label, language) {
+        stopSelection(s);
+        s.job = new AbortController();
+        s.selection = key;
+        s.ready = new Set();
+        for (const t of Array.from(s.video.textTracks || [])) {
+            if (t.mode === 'showing') {
+                s.previous.set(t, t.mode);
+                t.mode = 'disabled';
+            }
+        }
         // Reuse only matching label/language on the same video. Avoid mutating other extensions' tracks.
-        const k=key+'|'+language+'|'+label;let track=s.own.get(k);if(!track){track=s.video.addTextTrack('subtitles',label,language);s.own.set(k,track);}s.track=track;s.cueOriginal=new Map();track.mode='hidden';for(const cue of Array.from(track.cues||[]))track.removeCue(cue);s.cueKeys=new Set();track.mode='showing';render();return s.job;
+        const k = JSON.stringify([key.startsWith('embedded:') ? key : 'external', language, label]);
+        let track = s.own.get(k);
+        if (!track) {
+            track = s.video.addTextTrack('subtitles', label, language);
+            s.own.set(k, track);
+        }
+        s.track = track;
+        s.cueOriginal = new Map();
+        track.mode = 'hidden';
+        for (const cue of Array.from(track.cues || []))
+            track.removeCue(cue);
+        s.cueKeys = new Set();
+        track.mode = 'showing';
+        applyStyle(s, false);
+        render();
+        return s.job;
     }
-    function append(s,cues){const t=s.track;if(!t)return;for(const c of cues){const key=JSON.stringify([c.start,c.end,c.text]);if(s.cueKeys.has(key))continue;const start=Math.max(0,c.start+s.offset),end=c.end+s.offset;if(end<=start)continue;const body=cueText(c.text,prefs.conversion);const cue=new VTTCue(start,end,body);positionCue(cue,s.video);t.addCue(cue);s.cueOriginal.set(cue,c.text);s.cueKeys.add(key);}}
-    function updateConversion(s){for(const [cue,raw] of s.cueOriginal||[]){cue.text=cueText(raw,prefs.conversion);positionCue(cue,s.video);}}
-    function refreshCues(s){if(!s.track)return;s.track.mode='hidden';for(const c of Array.from(s.track.cues||[]))s.track.removeCue(c);s.cueKeys.clear();s.cueOriginal?.clear();s.ready.clear();s.failedWindows?.clear();s.track.mode='showing';if(s.task){s.queued=true;s.windowAbort?.abort();}if(s.externalCues)append(s,s.externalCues);else {s.queued=null;void loadWindow(s,true);}}
-    async function metadata(s){if(s.meta)return s.meta;if(!s.metaPromise){s.metaError=null;s.metaPromise=(async()=>{status(s,'正在读取内嵌字幕索引…');const token=progressStart(s,'metadata','正在定位字幕索引…');try{
-        assert(validHost(s.url),'当前播放源不是支持的 HTTP MP4');const source={url:s.url,signal:s.life.signal,onRetry:(id,event)=>progressRetry(s,'metadata',token,id,event)};
-        let version=null;source.onRangeInfo=info=>{version=info;};const head=await readRange(source,0,15,()=>active(s));delete source.onRangeInfo;ensure(s);
-        const key=await assetKey(s.fid,s.url,version);ensure(s);if(key&&s.diskEpoch===diskEpoch){s.diskAsset=key;s.mediaVersion=version;source.version=version;}
-        if(s.diskAsset){const cacheKey=s.diskAsset+':moov',hit=await diskGet(cacheKey);ensure(s);if(hit!==null){try{const buffer=await unpackMoov(hit);ensure(s);const parsed=parseMetadata(new DataView(buffer)),compact=compactMoov(parsed);s.meta=parsed;s.diskHit=true;
-            if(compact.byteLength<buffer.byteLength||(hit instanceof ArrayBuffer&&typeof CompressionStream==='function'&&typeof DecompressionStream==='function'&&compact.byteLength>=1024))void storeMoov(cacheKey,compact,s.diskEpoch);
-        }catch(e){ensure(s);if(s.diskEpoch===diskEpoch)await diskDrop(cacheKey);}}}
-        if(!s.meta){const {v}=await readMoov(source,()=>active(s),(done,total)=>progressUpdate(s,'metadata',token,'正在读取字幕索引',done,total),head);ensure(s);progressUpdate(s,'metadata',token,'正在解析字幕索引…',0,null);s.meta=parseMetadata(v);if(s.diskAsset){const compact=compactMoov(s.meta);void storeMoov(s.diskAsset+':moov',compact,s.diskEpoch);}}
-        ensure(s);status(s,s.meta.tracks.length?`检测到 ${s.meta.tracks.length} 条内嵌字幕${s.diskHit?'（缓存）':''}`:'未找到内嵌字幕');return s.meta;
-        }finally{progressEnd(s,'metadata',token);}})().catch(e=>{s.metaPromise=null;if(active(s)){s.metaError=e.message;status(s,`内嵌字幕检测失败：${e.message}（可手动重试）`);}throw e;});}return s.metaPromise;}
-    async function embedded(s,id,manual=true){const intent=++s.intent;try{const m=await metadata(s);ensure(s);if(intent!==s.intent)return;const t=m.tracks.find(x=>x.id===id);assert(t&&t.codec==='tx3g','此字幕格式暂不支持');if(!s.indexes.has(id))s.indexes.set(id,indexTrack(m,t));activate(s,`embedded:${id}`,title(t),t.language);s.embeddedId=id;if(manual)remember(s,{kind:'embedded',track:trackIdentity(t)});await loadWindow(s,true);}catch(e){if(active(s))status(s,e.message);}}
-    async function loadWindow(s,force=false){if(!active(s)||!s.selection?.startsWith('embedded:')||!s.job)return;const job=s.job;const idx=s.indexes.get(s.embeddedId);if(!idx)return;
-        const at=Math.max(0,s.video.currentTime-s.offset),win=Math.floor(at/WINDOW);const desired=[win];if(at%WINDOW>=WINDOW-25||force)desired.push(win+1);
-        const missing=desired.filter(x=>!s.ready.has(x)&&!s.failedWindows?.has(x));if(!missing.length)return;if(s.task){if(force&&!desired.every(x=>s.loading?.includes(x))){s.queued=true;s.windowAbort?.abort();}return;}
-        const ac=new AbortController();s.windowAbort=ac;s.loading=missing;const relay=()=>ac.abort();job.signal.addEventListener('abort',relay,{once:true});s.task=ac;
-        const id=s.embeddedId;let cache=s.raw.get(id);if(!cache){cache=new Map();s.raw.set(id,cache);}
-        let token=null,failedWindow=null;try{for(const n of missing){failedWindow=n;if(ac.signal.aborted)throw cancelled();const diskKey=s.diskAsset&&s.diskEpoch===diskEpoch?windowKey(s.diskAsset,id,n):null;let before=0;if(diskKey){const saved=await diskGet(diskKey);if(!active(s)||s.job!==job||ac.signal.aborted)return;mergeWindow(idx,n,cache,saved);before=windowEntries(idx,n,cache).length;}try{await extract({url:s.url,signal:ac.signal,version:s.mediaVersion,onRetry:(id,event)=>progressRetry(s,'selection',token,id,event)},idx,n*WINDOW,(n+1)*WINDOW,cache,(done,total)=>{if(!active(s)||s.job!==job||ac.signal.aborted||!total)return;if(!token)token=progressStart(s,'selection','正在加载字幕','embedded');progressUpdate(s,'selection',token,`正在加载字幕（${missing.indexOf(n)+1}/${missing.length} 段） · ${done}/${total} 请求`,done,total);},{at:Math.max(n*WINDOW,s.video.currentTime-s.offset),onBatch:batch=>{if(active(s)&&s.job===job&&!ac.signal.aborted)append(s,batch);}});}finally{if(diskKey&&s.diskEpoch===diskEpoch){const entries=windowEntries(idx,n,cache);if(entries.length>before)void diskPut(diskKey,entries,new TextEncoder().encode(JSON.stringify(entries)).length+256,s.diskEpoch);}}if(!active(s)||s.job!==job||ac.signal.aborted)return;s.ready.add(n);s.failedWindows?.delete(n);}if(!s.failedWindows?.size)status(s,`${title(s.meta.tracks.find(x=>x.id===id))} · 已加载 ${s.cueKeys.size} 条`);}
-        catch(e){if(active(s)&&s.job===job&&!ac.signal.aborted){s.failedWindows??=new Map();s.failedWindows.set(failedWindow,e.message);status(s,`字幕加载失败：${e.message}（可手动重试，已加载字幕保留）`);}}
-        finally{if(token)progressEnd(s,'selection',token);job.signal.removeEventListener('abort',relay);if(s.task===ac){s.task=null;s.loading=null;if(s.queued&&active(s)&&s.job===job){s.queued=null;void loadWindow(s,true);}}}
+    function append(s, cues) { const t = s.track; if (!t)
+        return; for (const c of cues) {
+        const key = JSON.stringify([c.start, c.end, c.text]);
+        if (s.cueKeys.has(key))
+            continue;
+        const start = Math.max(0, c.start + s.offset), end = c.end + s.offset;
+        if (end <= start)
+            continue;
+        const body = cueText(c.text, prefs.conversion);
+        const cue = new VTTCue(start, end, body);
+        positionCue(cue, s.video);
+        t.addCue(cue);
+        s.cueOriginal.set(cue, c.text);
+        s.cueKeys.add(key);
+    } }
+    function updateConversion(s) { for (const [cue, raw] of s.cueOriginal || []) {
+        cue.text = cueText(raw, prefs.conversion);
+        positionCue(cue, s.video);
+    } }
+    function refreshCues(s) { if (!s.track)
+        return; s.track.mode = 'hidden'; for (const c of Array.from(s.track.cues || []))
+        s.track.removeCue(c); s.cueKeys.clear(); s.cueOriginal?.clear(); s.ready.clear(); s.failedWindows?.clear(); s.track.mode = 'showing'; if (s.externalCues) {
+        append(s, s.externalCues);
     }
-    function retryWindow(s){if(!active(s)||!s.selection?.startsWith('embedded:'))return;s.failedWindows?.clear();status(s,'正在重试字幕加载…');if(s.task){s.queued=true;s.windowAbort?.abort();}else void loadWindow(s,true);}
-    async function external(s,name,bytes,key,job=null,manual=true){if(!active(s)||(job&&job!==s.job))return;assert(bytes.length<=MAX_SUB,'字幕文件超过 8 MiB');const cues=parseExternal(decodeFile(bytes,s.encoding),name);if(job){if(job!==s.job)return;clearTrack(s);}activate(s,key,name,'und');s.externalCues=cues;append(s,cues);if(manual)remember(s,key.startsWith('cloud:')?{kind:'cloud',fid:key.slice(6),name}:{kind:'local'});status(s,`${name} · ${cues.length} 条`);}
-    async function localFiles(s,files){let intent=++s.intent;for(const f of files){if(!active(s))return;if(!supported(f.name)){status(s,'仅支持 SRT/VTT/ASS/SSA');continue;}try{assert(f.size<=MAX_SUB,'字幕文件超过 8 MiB');const token=progressStart(s,'selection','正在读取本地字幕…');let bytes;try{bytes=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onprogress=e=>{if(s.intent===intent)progressUpdate(s,'selection',token,'正在读取本地字幕',e.loaded,e.lengthComputable?e.total:null);};reader.onload=()=>resolve(new Uint8Array(reader.result));reader.onerror=()=>reject(reader.error||Error('本地字幕读取失败'));reader.onabort=()=>reject(cancelled());reader.readAsArrayBuffer(f);});}finally{progressEnd(s,'selection',token);}ensure(s);if(s.intent!==intent)return;const key='local:'+Date.now()+':'+ ++s.localCount;s.local.set(key,{name:f.name,bytes});await external(s,f.name,bytes,key);intent=s.intent;}catch(e){if(active(s))status(s,e.message);}}}
-    async function browse(s,fid=null,up=false){if(!active(s))return;s.browseJob?.abort();const ac=new AbortController();s.browseJob=ac;const valid=()=>active(s)&&s.browseJob===ac&&!ac.signal.aborted;try{s.browsing=true;s.browseLoading=true;status(s,'正在读取网盘目录…');if(!s.fileInfo&&s.fid){const j=await api('/file/info',{fid:s.fid,_fetch_full_path:0},ac.signal);if(!valid())return;s.fileInfo=j.data;}
-        let target=fid??s.fileInfo?.pdir_fid??'0';
-        if(up){const current=s.folder;if(!current||current==='0')return;let parent=s.folderParents.get(current);if(parent==null){const j=await api('/file/info',{fid:current,_fetch_full_path:0},ac.signal);if(!valid())return;parent=j.data?.pdir_fid;assert(parent!=null&&String(parent)!==current&&(/^[\da-f]{32}$/i.test(String(parent))||String(parent)==='0'),'无法获取当前目录的上一级目录');s.folderParents.set(current,String(parent));}target=parent;}
-        target=String(target);const files=await listFolder(target,ac.signal);if(!valid())return;for(const f of files){if((f.dir||f.file_type===0)&&f.fid&&String(f.fid)!==target)s.folderParents.set(String(f.fid),target);}s.folder=target;s.files=files.filter(f=>f.dir||f.file_type===0||supported(f.file_name));s.matches=matching(s.fileInfo?.file_name||'',files);s.browsing=true;s.browseLoading=false;status(s,`目录：${s.files.length} 项`);}catch(e){if(valid()){s.browseLoading=false;status(s,`网盘读取失败：${e.message}`);}}finally{if(valid()&&s.browseLoading){s.browseLoading=false;render();}}}
-    async function loadCloud(s,f,manual=true){let job,token,intent,epoch=choiceEpoch;try{const key='cloud:'+f.fid;stopSelection(s);intent=s.intent;job=new AbortController();s.job=job;status(s,'正在下载字幕…');let bytes=s.cloud.get(key)?.bytes;if(!bytes){token=progressStart(s,'selection','正在下载网盘字幕…');bytes=await cloudFile(f.fid,job.signal,(done,total)=>progressUpdate(s,'selection',token,total?'正在下载网盘字幕':`正在下载网盘字幕 · ${(done/1024).toFixed(1)} KiB`,done,total),(id,event)=>progressRetry(s,'selection',token,id,event));}if(!active(s)||s.job!==job||s.intent!==intent||(!manual&&epoch!==choiceEpoch))return;s.cloud.set(key,{name:f.file_name,bytes});await external(s,f.file_name,bytes,key,job,manual);}catch(e){if(active(s)&&s.job===job&&s.intent===intent&&(manual||epoch===choiceEpoch)&&!job?.signal.aborted){s.cloudRetry=f;status(s,`网盘字幕失败：${e.message}（可手动重试）`);}}finally{if(token)progressEnd(s,'selection',token);}}
-    function init(v){if(session){session.video.removeAttribute('data-qds-styled');session.life.abort();session.browseJob?.abort();stopSelection(session);for(const [type,fn] of session.events)session.video.removeEventListener(type,fn);}if(!v){session=null;setOpen(false);closeDialog();host?.remove();return;}closeDialog();menuPage='main';const s={video:v,url:src(v),fid:currentFid(),diskEpoch,life:new AbortController(),events:[],meta:null,metaPromise:null,indexes:new Map(),raw:new Map(),local:new Map(),cloud:new Map(),localCount:0,previous:new Map(),own:new Map(),offset:0,encoding:'auto',intent:0,status:'点击检测内嵌字幕或加载外挂字幕',files:[],matches:[],folderParents:new Map(),browsing:false,selection:null};session=s;
-        for(const type of ['seeking','seeked','play','ratechange','timeupdate']){const fn=()=>{void loadWindow(s,type==='seeking');};v.addEventListener(type,fn);s.events.push([type,fn]);}render();}
-    let menuPage='main', cloudChoice=null, cloudOpen=false;
-    const defaults={color:'#ffffff',x:50,y:100,size:'normal',opacity:50,conversion:'original'};
-    const clampPercent=v=>Math.max(0,Math.min(100,v));
-    let prefs={...defaults};
-    try{const x=JSON.parse(localStorage.getItem('qds-subtitle-style')||'{}');if(/^#[0-9a-f]{6}$/i.test(x.color))prefs.color=x.color;if(Number.isFinite(x.x))prefs.x=clampPercent(x.x);if(Number.isFinite(x.y))prefs.y=clampPercent(x.y);else if(['top','middle','bottom'].includes(x.position))prefs.y={top:8,middle:50,bottom:100}[x.position];if(['small','normal','large','huge'].includes(x.size))prefs.size=x.size;if(Number.isFinite(x.opacity))prefs.opacity=clampPercent(x.opacity);if(conversionModes.includes(x.conversion))prefs.conversion=x.conversion;}catch{}
+    else if (s.task) {
+        s.queued = true;
+        s.windowAbort?.abort();
+    }
+    else {
+        void loadWindow(s, true);
+    } }
+    // ---- 12. Embedded subtitle loading ----
+    async function metadata(s) {
+        ensure(s);
+        if (s.meta)
+            return s.meta;
+        if (!s.metaPromise) {
+            s.metaError = null;
+            s.metaPromise = (async () => {
+                status(s, '正在读取内嵌字幕索引…');
+                const token = progressStart(s, 'metadata', '正在定位字幕索引…');
+                try {
+                    assert(validHost(s.url), '当前播放源不是支持的 HTTP MP4');
+                    const source = { url: s.url, signal: s.life.signal, onRetry: (id, event) => progressRetry(s, 'metadata', token, id, event) };
+                    let version = null;
+                    source.onRangeInfo = info => { version = info; };
+                    const head = await readRange(source, 0, 15, () => active(s));
+                    delete source.onRangeInfo;
+                    ensure(s);
+                    const key = await assetKey(s.fid, s.url, version);
+                    ensure(s);
+                    if (/^"[^"\r\n]+"$/.test(version?.etag || '') && Number.isSafeInteger(version.total)) {
+                        s.mediaVersion = version;
+                        source.version = version;
+                    }
+                    if (key && s.diskEpoch === diskEpoch)
+                        s.diskAsset = key;
+                    if (s.diskAsset) {
+                        const cacheKey = s.diskAsset + ':moov', hit = await diskGet(cacheKey);
+                        ensure(s);
+                        if (hit !== null) {
+                            try {
+                                const buffer = await unpackMoov(hit);
+                                ensure(s);
+                                const parsed = parseMetadata(new DataView(buffer)), compact = compactMoov(parsed);
+                                s.meta = compact.byteLength < buffer.byteLength ? parseMetadata(new DataView(compact)) : parsed;
+                                s.diskHit = true;
+                                if (compact.byteLength < buffer.byteLength || (hit instanceof ArrayBuffer && typeof CompressionStream === 'function' && typeof DecompressionStream === 'function' && compact.byteLength >= 1024))
+                                    void storeMoov(cacheKey, compact, s.diskEpoch);
+                            }
+                            catch (e) {
+                                ensure(s);
+                                if (s.diskEpoch === diskEpoch)
+                                    await diskDrop(cacheKey);
+                            }
+                        }
+                    }
+                    if (!s.meta) {
+                        const { v } = await readMoov(source, () => active(s), (done, total) => progressUpdate(s, 'metadata', token, '正在读取字幕索引', done, total), head);
+                        ensure(s);
+                        progressUpdate(s, 'metadata', token, '正在解析字幕索引…', 0, null);
+                        const parsed = parseMetadata(v);
+                        const compact = compactMoov(parsed);
+                        s.meta = parseMetadata(new DataView(compact));
+                        if (s.diskAsset)
+                            void storeMoov(s.diskAsset + ':moov', compact, s.diskEpoch);
+                    }
+                    ensure(s);
+                    status(s, s.meta.tracks.length ? `检测到 ${s.meta.tracks.length} 条内嵌字幕${s.diskHit ? '（缓存）' : ''}` : '未找到内嵌字幕');
+                    return s.meta;
+                }
+                finally {
+                    progressEnd(s, 'metadata', token);
+                }
+            })().catch(e => { s.metaPromise = null; if (active(s)) {
+                s.metaError = e.message;
+                status(s, `内嵌字幕检测失败：${e.message}（可手动重试）`);
+            } throw e; });
+        }
+        return s.metaPromise;
+    }
+    async function embedded(s, id, manual = true) { if (!active(s))
+        return; if (manual) {
+        s.localImport?.abort();
+        cancelAuto(s);
+    } const intent = ++s.intent; try {
+        const m = await metadata(s);
+        ensure(s);
+        if (intent !== s.intent)
+            return;
+        const t = m.tracks.find(x => x.id === id);
+        assert(t && t.codec === 'tx3g', '此字幕格式暂不支持');
+        if (!s.indexes.has(id))
+            s.indexes.set(id, indexTrack(m, t));
+        activate(s, `embedded:${id}`, title(t), t.language);
+        s.embeddedId = id;
+        if (manual)
+            remember(s, { kind: 'embedded', track: trackIdentity(t) });
+        await loadWindow(s, true);
+    }
+    catch (e) {
+        if (active(s) && s.intent === intent)
+            status(s, e.message);
+    } }
+    async function loadWindow(s, force = false) {
+        if (!active(s) || !s.selection?.startsWith('embedded:') || !s.job)
+            return;
+        const job = s.job;
+        const idx = s.indexes.get(s.embeddedId);
+        if (!idx)
+            return;
+        const at = Math.max(0, s.video.currentTime - s.offset), win = Math.floor(at / WINDOW);
+        const desired = [win];
+        if (at % WINDOW >= WINDOW - 25 || force)
+            desired.push(win + 1);
+        const missing = desired.filter(x => !s.ready.has(x) && !s.failedWindows?.has(x));
+        if (!missing.length)
+            return;
+        if (s.task) {
+            if (force && !desired.every(x => s.loading?.includes(x))) {
+                s.queued = true;
+                s.windowAbort?.abort();
+            }
+            return;
+        }
+        const ac = new AbortController();
+        s.windowAbort = ac;
+        s.loading = missing;
+        const relay = () => ac.abort();
+        job.signal.addEventListener('abort', relay, { once: true });
+        s.task = ac;
+        const id = s.embeddedId;
+        let cache = s.raw.get(id);
+        if (!cache) {
+            cache = new Map();
+            s.raw.set(id, cache);
+        }
+        let token = null, failedWindow = null;
+        try {
+            for (const n of missing) {
+                failedWindow = n;
+                if (ac.signal.aborted)
+                    throw cancelled();
+                const diskKey = s.diskAsset && s.diskEpoch === diskEpoch ? windowKey(s.diskAsset, id, n) : null;
+                let before = 0;
+                if (diskKey) {
+                    const saved = await diskGet(diskKey);
+                    if (!active(s) || s.job !== job || ac.signal.aborted)
+                        return;
+                    mergeWindow(idx, n, cache, saved);
+                    before = windowEntries(idx, n, cache).length;
+                }
+                try {
+                    await extract({ url: s.url, signal: ac.signal, version: s.mediaVersion, onRetry: (id, event) => progressRetry(s, 'selection', token, id, event) }, idx, n * WINDOW, (n + 1) * WINDOW, cache, (done, total) => { if (!active(s) || s.job !== job || ac.signal.aborted || !total)
+                        return; if (!token)
+                        token = progressStart(s, 'selection', '正在加载字幕', 'embedded'); progressUpdate(s, 'selection', token, `正在加载字幕（${missing.indexOf(n) + 1}/${missing.length} 段） · ${done}/${total} 请求`, done, total); }, { at: Math.max(n * WINDOW, s.video.currentTime - s.offset), onBatch: batch => { if (active(s) && s.job === job && !ac.signal.aborted)
+                            append(s, batch); } });
+                }
+                finally {
+                    if (diskKey && s.diskEpoch === diskEpoch) {
+                        const entries = windowEntries(idx, n, cache);
+                        if (entries.length > before)
+                            void diskPut(diskKey, entries, new TextEncoder().encode(JSON.stringify(entries)).length + 256, s.diskEpoch);
+                    }
+                }
+                if (!active(s) || s.job !== job || ac.signal.aborted)
+                    return;
+                s.ready.add(n);
+                s.failedWindows?.delete(n);
+            }
+            if (!s.failedWindows?.size)
+                status(s, `${title(s.meta.tracks.find(x => x.id === id))} · 已加载 ${s.cueKeys.size} 条`);
+        }
+        catch (e) {
+            if (active(s) && s.job === job && !ac.signal.aborted) {
+                s.failedWindows ??= new Map();
+                s.failedWindows.set(failedWindow, e.message);
+                status(s, `字幕加载失败：${e.message}（可手动重试，已加载字幕保留）`);
+            }
+        }
+        finally {
+            if (token)
+                progressEnd(s, 'selection', token);
+            job.signal.removeEventListener('abort', relay);
+            if (s.task === ac) {
+                s.task = null;
+                s.loading = null;
+                if (s.queued && active(s) && s.job === job) {
+                    s.queued = null;
+                    void loadWindow(s, true);
+                }
+            }
+        }
+    }
+    function retryWindow(s) { if (!active(s) || !s.selection?.startsWith('embedded:'))
+        return; s.failedWindows?.clear(); status(s, '正在重试字幕加载…'); if (s.task) {
+        s.queued = true;
+        s.windowAbort?.abort();
+    }
+    else
+        void loadWindow(s, true); }
+    // ---- 13. External subtitles and cloud browsing ----
+    async function external(s, name, bytes, key, job = null, manual = true) { if (!active(s) || (job && job !== s.job))
+        return; assert(bytes.length <= MAX_SUB, '字幕文件超过 8 MiB'); const cues = parseExternal(decodeFile(bytes, s.encoding), name); if (job) {
+        if (job !== s.job)
+            return;
+        clearTrack(s);
+    } activate(s, key, name, 'und'); s.externalCues = cues; append(s, cues); if (manual)
+        remember(s, key.startsWith('cloud:') ? { kind: 'cloud', fid: key.slice(6), name } : { kind: 'local' }); status(s, `${name} · ${cues.length} 条`); }
+    async function readLocalFile(file, signal, onProgress) {
+        return new Promise((resolve, reject) => {
+            if (signal.aborted) {
+                reject(cancelled());
+                return;
+            }
+            const reader = new FileReader();
+            const abort = () => reader.abort();
+            const finish = (error, bytes) => {
+                signal.removeEventListener('abort', abort);
+                error ? reject(error) : resolve(bytes);
+            };
+            reader.onprogress = onProgress;
+            reader.onload = () => finish(null, new Uint8Array(reader.result));
+            reader.onerror = () => finish(reader.error || Error('本地字幕读取失败'));
+            reader.onabort = () => finish(cancelled());
+            signal.addEventListener('abort', abort, { once: true });
+            try {
+                reader.readAsArrayBuffer(file);
+            }
+            catch (e) {
+                finish(e);
+            }
+        });
+    }
+    async function localFiles(s, files) {
+        if (!active(s))
+            return;
+        cancelAuto(s);
+        s.localImport?.abort();
+        const ac = new AbortController();
+        s.localImport = ac;
+        let intent = ++s.intent;
+        const valid = () => active(s) && s.localImport === ac && !ac.signal.aborted && s.intent === intent;
+        try {
+            for (const f of files) {
+                if (!valid())
+                    return;
+                if (!supported(f.name)) {
+                    status(s, '仅支持 SRT/VTT/ASS/SSA');
+                    continue;
+                }
+                try {
+                    assert(f.size <= MAX_SUB, '字幕文件超过 8 MiB');
+                    const token = progressStart(s, 'selection', '正在读取本地字幕…');
+                    let bytes;
+                    try {
+                        bytes = await readLocalFile(f, ac.signal, e => {
+                            if (valid())
+                                progressUpdate(s, 'selection', token, '正在读取本地字幕', e.loaded, e.lengthComputable ? e.total : null);
+                        });
+                    }
+                    finally {
+                        progressEnd(s, 'selection', token);
+                    }
+                    if (!valid())
+                        return;
+                    const key = 'local:' + Date.now() + ':' + ++s.localCount;
+                    s.local.set(key, { name: f.name, bytes });
+                    await external(s, f.name, bytes, key);
+                    intent = s.intent;
+                }
+                catch (e) {
+                    if (valid())
+                        status(s, e.message);
+                }
+            }
+        }
+        finally {
+            if (s.localImport === ac)
+                s.localImport = null;
+        }
+    }
+    async function browse(s, fid = null, up = false) {
+        if (!active(s))
+            return;
+        s.browseJob?.abort();
+        const ac = new AbortController();
+        s.browseJob = ac;
+        const valid = () => active(s) && s.browseJob === ac && !ac.signal.aborted;
+        try {
+            s.browsing = true;
+            s.browseLoading = true;
+            status(s, '正在读取网盘目录…');
+            if (!s.fileInfo && s.fid) {
+                const j = await api('/file/info', { fid: s.fid, _fetch_full_path: 0 }, ac.signal);
+                if (!valid())
+                    return;
+                s.fileInfo = j.data;
+            }
+            let target = fid ?? s.fileInfo?.pdir_fid ?? '0';
+            if (up) {
+                const current = s.folder;
+                if (!current || current === '0')
+                    return;
+                let parent = s.folderParents.get(current);
+                if (parent == null) {
+                    const j = await api('/file/info', { fid: current, _fetch_full_path: 0 }, ac.signal);
+                    if (!valid())
+                        return;
+                    parent = j.data?.pdir_fid;
+                    assert(parent != null && String(parent) !== current && (/^[\da-f]{32}$/i.test(String(parent)) || String(parent) === '0'), '无法获取当前目录的上一级目录');
+                    s.folderParents.set(current, String(parent));
+                }
+                target = parent;
+            }
+            target = String(target);
+            const files = await listFolder(target, ac.signal);
+            if (!valid())
+                return;
+            for (const f of files) {
+                if ((f.dir || f.file_type === 0 || f.file_type === '0') && f.fid && String(f.fid) !== target)
+                    s.folderParents.set(String(f.fid), target);
+            }
+            s.folder = target;
+            s.files = files.filter(f => f.dir || f.file_type === 0 || f.file_type === '0' || supported(f.file_name));
+            s.matches = matching(s.fileInfo?.file_name || '', files.filter(f => !f.dir && f.file_type !== 0 && f.file_type !== '0'));
+            s.browsing = true;
+            s.browseLoading = false;
+            status(s, `目录：${s.files.length} 项`);
+        }
+        catch (e) {
+            if (valid()) {
+                s.browseLoading = false;
+                status(s, `网盘读取失败：${e.message}`);
+            }
+        }
+        finally {
+            if (valid() && s.browseLoading) {
+                s.browseLoading = false;
+                render();
+            }
+        }
+    }
+    async function loadCloud(s, f, manual = true, auto = false) { if (!active(s))
+        return; if (manual) {
+        s.localImport?.abort();
+        cancelAuto(s);
+    } if (auto && (!prefs.autoMatch || s.autoCancelled))
+        return; let job, token, intent, epoch = choiceEpoch; try {
+        const key = 'cloud:' + f.fid;
+        stopSelection(s);
+        intent = s.intent;
+        job = new AbortController();
+        s.job = job;
+        if (auto)
+            s.autoDownload = job;
+        status(s, '正在下载字幕…');
+        let bytes = s.cloud.get(key)?.bytes;
+        if (!bytes) {
+            token = progressStart(s, 'selection', '正在下载网盘字幕…');
+            bytes = await cloudFile(f.fid, job.signal, (done, total) => progressUpdate(s, 'selection', token, total ? '正在下载网盘字幕' : `正在下载网盘字幕 · ${(done / 1024).toFixed(1)} KiB`, done, total), (id, event) => progressRetry(s, 'selection', token, id, event));
+        }
+        if (!active(s) || s.job !== job || s.intent !== intent || job.signal.aborted || (!manual && epoch !== choiceEpoch) || (auto && (!prefs.autoMatch || s.autoCancelled)))
+            return;
+        s.cloud.set(key, { name: f.file_name, bytes });
+        await external(s, f.file_name, bytes, key, job, manual);
+    }
+    catch (e) {
+        if (active(s) && s.job === job && s.intent === intent && (manual || epoch === choiceEpoch) && !job?.signal.aborted) {
+            s.cloudRetry = f;
+            status(s, `网盘字幕失败：${e.message}（可手动重试）`);
+        }
+    }
+    finally {
+        if (token)
+            progressEnd(s, 'selection', token);
+        if (auto && s.autoDownload === job)
+            s.autoDownload = null;
+    } }
+    class PlaybackSession {
+        constructor(video, { fid = currentFid(), url = src(video), awaitingSource = false } = {}) {
+            this.video = video;
+            this.url = url;
+            this.fid = fid;
+            this.awaitingSource = awaitingSource;
+            this.diskEpoch = diskEpoch;
+            this.life = new AbortController();
+            this.events = [];
+            this.meta = null;
+            this.metaPromise = null;
+            this.indexes = new Map();
+            this.raw = new Map();
+            this.local = new Map();
+            this.cloud = new Map();
+            this.localCount = 0;
+            this.previous = new Map();
+            this.own = ownedTracks(video);
+            this.progress = new Map();
+            this.ready = new Set();
+            this.failedWindows = new Map();
+            this.offset = 0;
+            this.encoding = 'auto';
+            this.intent = 0;
+            this.selection = null;
+            this.status = awaitingSource ? '等待视频播放源切换' : '点击检测内嵌字幕或加载外挂字幕';
+            this.files = [];
+            this.matches = [];
+            this.autoCandidates = [];
+            this.directoryCandidates = null;
+            this.directoryPromise = null;
+            this.directoryError = null;
+            this.folderParents = new Map();
+            this.browsing = false;
+            this.autoStarted = false;
+            this.autoFinished = false;
+            this.autoCancelled = false;
+        }
+        matchesPlayback(video, fid, url) {
+            return this.video === video && this.fid === fid && this.url === url;
+        }
+        bind() {
+            for (const type of ['seeking', 'seeked', 'play', 'ratechange', 'timeupdate']) {
+                const fn = () => { void loadWindow(this, type === 'seeking'); };
+                this.video.addEventListener(type, fn);
+                this.events.push([type, fn]);
+            }
+        }
+        dispose() {
+            this.life.abort();
+            this.localImport?.abort();
+            cancelAuto(this);
+            this.browseJob?.abort();
+            stopSelection(this);
+            this.video.removeAttribute('data-qds-styled');
+            for (const [type, fn] of this.events)
+                this.video.removeEventListener(type, fn);
+            this.events.length = 0;
+        }
+    }
+    function init(v, identity) {
+        const old = session;
+        // Close the old dialog before assigning a new session. Stale callbacks must
+        // see a detached session even if the same video node is being reused.
+        closeDialog();
+        session = null;
+        old?.dispose();
+        if (!v) {
+            setOpen(false);
+            host?.remove();
+            restoreNativeControls();
+            return;
+        }
+        menuPage = 'main';
+        session = new PlaybackSession(v, identity);
+        session.bind();
+        render();
+    }
+    // ---- 14. Menu state and subtitle styling ----
+    let menuPage = 'main', cloudChoice = null, cloudOpen = false;
+    const defaults = { color: '#ffffff', x: 50, y: 100, size: 'normal', opacity: 50, conversion: 'original', autoMatch: true };
+    const clampPercent = v => Math.max(0, Math.min(100, v));
+    let prefs = { ...defaults };
+    try {
+        const x = JSON.parse(localStorage.getItem('qds-subtitle-style') || '{}');
+        if (/^#[0-9a-f]{6}$/i.test(x.color))
+            prefs.color = x.color;
+        if (Number.isFinite(x.x))
+            prefs.x = clampPercent(x.x);
+        if (Number.isFinite(x.y))
+            prefs.y = clampPercent(x.y);
+        else if (['top', 'middle', 'bottom'].includes(x.position))
+            prefs.y = { top: 8, middle: 50, bottom: 100 }[x.position];
+        if (['small', 'normal', 'large', 'huge'].includes(x.size))
+            prefs.size = x.size;
+        if (Number.isFinite(x.opacity))
+            prefs.opacity = clampPercent(x.opacity);
+        if (conversionModes.includes(x.conversion))
+            prefs.conversion = x.conversion;
+        if (typeof x.autoMatch === 'boolean')
+            prefs.autoMatch = x.autoMatch;
+    }
+    catch { }
     let measureContext;
-    function positionCue(c,v){
-        c.align='center';c.positionAlign='center';c.size=100;
+    function positionCue(c, v) {
+        c.align = 'center';
+        c.positionAlign = 'center';
+        c.size = 100;
         // Use the available horizontal travel rather than placing a zero-width cue at an edge.
         // Native WebVTT still controls final wrapping and collision avoidance.
-        let half=5;
-        if(v&&v.clientWidth&&v.clientHeight&&prefs.x!==50){
-            const ratio=v.videoWidth&&v.videoHeight?v.videoWidth/v.videoHeight:v.clientWidth/v.clientHeight;
-            const w=Math.min(v.clientWidth,v.clientHeight*ratio),h=Math.min(v.clientHeight,v.clientWidth/ratio);
-            try{measureContext??=document.createElement('canvas').getContext('2d');if(measureContext){measureContext.font=`${Math.max(12,h*.05)*{small:.75,normal:1,large:1.3,huge:1.6}[prefs.size]}px sans-serif`;const width=Math.max(...c.text.split(/\r?\n/).map(line=>measureContext.measureText(line).width));half=Math.min(50,Math.max(5,width/w*50+3));}}catch{}
+        let half = 5;
+        if (v && v.clientWidth && v.clientHeight && prefs.x !== 50) {
+            const ratio = v.videoWidth && v.videoHeight ? v.videoWidth / v.videoHeight : v.clientWidth / v.clientHeight;
+            const w = Math.min(v.clientWidth, v.clientHeight * ratio), h = Math.min(v.clientHeight, v.clientWidth / ratio);
+            try {
+                measureContext ??= document.createElement('canvas').getContext('2d');
+                if (measureContext) {
+                    measureContext.font = `${Math.max(12, h * .05) * { small: .75, normal: 1, large: 1.3, huge: 1.6 }[prefs.size]}px sans-serif`;
+                    const width = Math.max(...c.text.split(/\r?\n/).map(line => measureContext.measureText(line).width));
+                    half = Math.min(50, Math.max(5, width / w * 50 + 3));
+                }
+            }
+            catch { }
         }
-        c.position=half+(100-2*half)*prefs.x/100;
-        if(prefs.y===100){c.snapToLines=true;c.line='auto';c.lineAlign='start';}
-        else{c.snapToLines=false;c.line=prefs.y;c.lineAlign=prefs.y===0?'start':'center';}
+        c.position = half + (100 - 2 * half) * prefs.x / 100;
+        if (prefs.y === 100) {
+            c.snapToLines = true;
+            c.line = 'auto';
+            c.lineAlign = 'start';
+        }
+        else {
+            c.snapToLines = false;
+            c.line = prefs.y;
+            c.lineAlign = prefs.y === 0 ? 'start' : 'center';
+        }
     }
-    function applyStyle(s,save=true){if(!s)return;if(save)try{localStorage.setItem('qds-subtitle-style',JSON.stringify(prefs));}catch{};let style=document.getElementById('qds-caption-style');if(!style){style=document.createElement('style');style.id='qds-caption-style';document.head.append(style);}if(s.track)s.video.setAttribute('data-qds-styled','');else s.video.removeAttribute('data-qds-styled');style.textContent=`video[data-qds-styled]::cue {color:${prefs.color};background-color:rgba(0,0,0,${1-prefs.opacity/100});font-size:${{small:75,normal:100,large:130,huge:160}[prefs.size]}%;}`;for(const c of Array.from(s.track?.cues||[]))positionCue(c,s.video);}
-    function button(text,fn,selected=false){const b=document.createElement('button');b.type='button';b.className='item';b.textContent=text;b.setAttribute('aria-checked',String(selected));b.addEventListener('click',fn);return b;}
-    function node(tag,cls,text){const n=document.createElement(tag);if(cls)n.className=cls;if(text!=null)n.textContent=text;return n;}
-    function fitPanel(){
-        if(!open||!host||host.hidden)return;
-        const sh=host.shadowRoot,p=sh.querySelector('.panel'),main=sh.querySelector('.content'),sub=sh.querySelector('.sub'),r=host.getBoundingClientRect();
-        const margin=8,gap=4,vw=window.innerWidth,vh=window.innerHeight;
+    function applyStyle(s, save = true) { if (!s)
+        return; if (save)
+        try {
+            localStorage.setItem('qds-subtitle-style', JSON.stringify(prefs));
+        }
+        catch { } ; let style = document.getElementById('qds-caption-style'); if (!style) {
+        style = document.createElement('style');
+        style.id = 'qds-caption-style';
+        document.head.append(style);
+    } if (s.track)
+        s.video.setAttribute('data-qds-styled', '');
+    else
+        s.video.removeAttribute('data-qds-styled'); style.textContent = `video[data-qds-styled]::cue {color:${prefs.color};background-color:rgba(0,0,0,${1 - prefs.opacity / 100});font-size:${{ small: 75, normal: 100, large: 130, huge: 160 }[prefs.size]}%;}`; for (const c of Array.from(s.track?.cues || []))
+        positionCue(c, s.video); }
+    function button(text, fn, selected = false) { const b = document.createElement('button'); b.type = 'button'; b.className = 'item'; b.textContent = text; b.setAttribute('aria-checked', String(selected)); b.addEventListener('click', fn); return b; }
+    function node(tag, cls, text) { const n = document.createElement(tag); if (cls)
+        n.className = cls; if (text != null)
+        n.textContent = text; return n; }
+    // ---- 15. Menu geometry and transitions ----
+    function fitPanel() {
+        if (!open || !host || host.hidden)
+            return;
+        const sh = host.shadowRoot, p = sh.querySelector('.panel'), main = sh.querySelector('.content'), sub = sh.querySelector('.sub'), r = host.getBoundingClientRect();
+        const margin = 8, gap = 4, vw = window.innerWidth, vh = window.innerHeight;
         // The primary panel is sized and positioned independently of its flyout.
         // Quark's native top-right popover uses 37px bottom padding + 10px margin.
         // Measure from the TOP of the trigger, not the bottom of its host.
-        const clearance=47, bottom=Math.max(margin+1,Math.min(vh-margin,r.top-clearance));
+        const clearance = 47, bottom = Math.max(margin + 1, Math.min(vh - margin, r.top - clearance));
         // Use the same viewport bottom edge for the panel and flyout.
-        p.style.bottom=(r.bottom-bottom)+'px';
-        p.style.setProperty('--available',Math.max(1,bottom-margin)+'px');
-        p.style.left='auto';p.style.right='0';
-        const w=p.offsetWidth,left=Math.max(margin,Math.min(r.right-w,vw-w-margin));
-        p.style.left=(left-r.left)+'px';p.style.right='auto';
-        if(sub.hidden||sub.classList.contains('leaving'))return;
-        const anchor=main.querySelector('.parent[data-open="true"]');
-        if(!anchor)return;
+        p.style.bottom = (r.bottom - bottom) + 'px';
+        p.style.setProperty('--available', Math.max(1, bottom - margin) + 'px');
+        p.style.left = 'auto';
+        p.style.right = '0';
+        const w = p.offsetWidth, left = Math.max(margin, Math.min(r.right - w, vw - w - margin));
+        p.style.left = (left - r.left) + 'px';
+        p.style.right = 'auto';
+        if (sub.hidden || sub.classList.contains('leaving'))
+            return;
+        const anchor = main.querySelector('.parent[data-open="true"]');
+        if (!anchor)
+            return;
         // Keep the submenu within the usable area above the controls, opening
         // to the right when possible or to the left when space is tighter.
-        const rightSpace=Math.max(0,vw-margin-left-w-gap),leftSpace=Math.max(0,left-margin-gap);
-        const preferred=vw<=520?210:252;
-        const onRight=rightSpace>=preferred||rightSpace>=leftSpace;
-        const space=onRight?rightSpace:leftSpace;
-        sub.style.width=Math.min(preferred,Math.max(1,space))+'px';
-        let maxHeight=Math.max(1,bottom-margin);
-        if(menuPage==='embedded'){
+        const rightSpace = Math.max(0, vw - margin - left - w - gap), leftSpace = Math.max(0, left - margin - gap);
+        const preferred = vw <= 520 ? 210 : 252;
+        const onRight = rightSpace >= preferred || rightSpace >= leftSpace;
+        const space = onRight ? rightSpace : leftSpace;
+        sub.style.width = Math.min(preferred, Math.max(1, space)) + 'px';
+        let maxHeight = Math.max(1, bottom - margin);
+        if (menuPage === 'external') maxHeight = Math.min(maxHeight, Math.max(1, Math.floor(vh * 0.60)));
+        if (menuPage === 'embedded') {
             // Limit the track flyout, not the primary menu or settings panel.
             // Measure real row heights so wrapped titles and browser zoom are respected.
-            maxHeight=Math.min(maxHeight,Math.max(1,Math.floor(vh*0.60)));
-            const rows=sub.querySelectorAll('[data-track-id]');
-            if(rows.length>10){
-                const tenth=rows[9],css=getComputedStyle(sub);
-                const limit=tenth.offsetTop+tenth.offsetHeight+parseFloat(css.paddingBottom)+parseFloat(css.borderTopWidth)+parseFloat(css.borderBottomWidth);
-                maxHeight=Math.min(maxHeight,Math.ceil(limit));
+            maxHeight = Math.min(maxHeight, Math.max(1, Math.floor(vh * 0.60)));
+            const rows = sub.querySelectorAll('[data-track-id]');
+            if (rows.length > 10) {
+                const tenth = rows[9], css = getComputedStyle(sub);
+                const limit = tenth.offsetTop + tenth.offsetHeight + parseFloat(css.paddingBottom) + parseFloat(css.borderTopWidth) + parseFloat(css.borderBottomWidth);
+                maxHeight = Math.min(maxHeight, Math.ceil(limit));
             }
         }
-        sub.style.maxHeight=maxHeight+'px';
-        const panelTop=r.top+p.offsetTop;
-        const anchorCenter=panelTop+anchor.offsetTop-main.scrollTop+anchor.offsetHeight/2;
-        const h=sub.offsetHeight;
-        const top=Math.max(margin,Math.min(anchorCenter-h/2,bottom-h));
-        sub.style.left=onRight?(w+gap)+'px':(-sub.offsetWidth-gap)+'px';
-        sub.style.top=(top-panelTop)+'px';
-        sub.dataset.side=onRight?'right':'left';
+        sub.style.maxHeight = maxHeight + 'px';
+        const panelTop = r.top + p.offsetTop;
+        const anchorCenter = panelTop + anchor.offsetTop - main.scrollTop + anchor.offsetHeight / 2;
+        const h = sub.offsetHeight;
+        const top = Math.max(margin, Math.min(anchorCenter - h / 2, bottom - h));
+        sub.style.left = onRight ? (w + gap) + 'px' : (-sub.offsetWidth - gap) + 'px';
+        sub.style.top = (top - panelTop) + 'px';
+        sub.dataset.side = onRight ? 'right' : 'left';
     }
-    const menuMotionMs=90;
-    function finishSubHide(sub){clearTimeout(subHideTimer);sub.hidden=true;sub.inert=true;sub.classList.remove('visible','leaving');sub.replaceChildren();}
-    function hideSub(sub,animate){clearTimeout(subHideTimer);sub.inert=true;if(sub.hidden)return;if(!animate){finishSubHide(sub);return;}sub.classList.remove('visible');sub.classList.add('leaving');subHideTimer=setTimeout(()=>finishSubHide(sub),menuMotionMs+20);}
-    function setOpen(value){const changed=open!==value;open=value;clearTimeout(closeTimer);if(!value)menuPage='main';if(host){const panel=host.shadowRoot.querySelector('.panel'),sub=host.shadowRoot.querySelector('.sub');host.shadowRoot.querySelector('.trigger').setAttribute('aria-expanded',String(value));if(value){clearTimeout(panelHideTimer);panel.classList.remove('leaving');panel.inert=false;panel.hidden=false;if(changed)render();void panel.offsetWidth;panel.classList.add('visible');}else if(changed||host.hidden||!host.isConnected){clearTimeout(panelHideTimer);panel.inert=true;panel.classList.remove('visible');const finish=()=>{panel.hidden=true;panel.classList.remove('leaving');finishSubHide(sub);if(session&&host?.shadowRoot?.querySelector('.panel')===panel)render();};if(panel.hidden||host.hidden||!host.isConnected)finish();else{panel.classList.add('leaving');panelHideTimer=setTimeout(finish,menuMotionMs+20);}}}if(value)fitPanel();if(value&&session&&!session.meta&&!session.metaPromise&&!session.metaError&&validHostSafe(session.url))void metadata(session).catch(()=>{});}
-    function validHostSafe(url){try{return validHost(url);}catch{return false;}}
-    function closeDialog(){cloudOpen=false;cloudChoice=null;if(session){session.browseJob?.abort();session.browsing=false;}const d=host?.shadowRoot.querySelector('dialog');if(d?.open)d.close();}
-    function openCloud(s){cloudChoice=null;cloudOpen=true;s.browsing=true;setOpen(false);render();const d=host.shadowRoot.querySelector('dialog');if(!d.open)d.showModal();void browse(s,null);}
-    function makeHost(){const el=document.createElement('div');el.id='quark-subtitles-menu';const sh=el.attachShadow({mode:'open'});sh.innerHTML=`<style>
-    :host([hidden]){display:none!important}:host{position:relative;display:inline-flex;align-items:center;flex:none;font:14px/1.45 system-ui,'Microsoft YaHei',sans-serif;color:#fff;z-index:100;pointer-events:auto}*{box-sizing:border-box}button,select,input{font:inherit}button{cursor:pointer;color:inherit}button:focus-visible{outline:1px solid #bbb}.trigger{background:none;border:0;padding:0 12px;height:32px;white-space:nowrap}.trigger:hover{color:#fff}.panel{position:absolute;bottom:79px;right:0;display:block;width:max-content;max-width:calc(100vw - 16px);color:#fff;transform-origin:bottom right;opacity:0;transform:scale(.96);transition:opacity .16s ease,transform .16s ease}.panel.visible{opacity:1;transform:scale(1)}.panel.leaving,.sub.leaving{pointer-events:none;transition-duration:.09s}.panel[hidden],.sub[hidden]{display:none}.pane{background:#151515;border:1px solid #ffffff18;border-radius:12px;box-shadow:0 6px 22px #0005;padding:7px;overflow:auto;max-height:var(--available,360px);scrollbar-width:none;-ms-overflow-style:none}.pane::-webkit-scrollbar,.files::-webkit-scrollbar{display:none;width:0;height:0}.content{width:min(224px,calc(100vw - 16px));flex:none}.sub{position:absolute;top:0;left:100%;width:252px;max-width:none;flex:none;overscroll-behavior:contain;opacity:0;transform:translateX(-4px);transition:opacity .16s ease,transform .16s ease}.sub[data-side=left]{transform:translateX(4px)}.sub.visible,.sub[data-side=left].visible{opacity:1;transform:translateX(0)}@media(prefers-reduced-motion:reduce){.panel,.sub{transition:none}}.content.settings-page{width:min(350px,calc(100vw - 16px))}.item{display:block;width:100%;padding:10px 12px;background:transparent;border:0;color:#fff;text-align:left;border-radius:6px;white-space:normal;overflow-wrap:anywhere}.item:hover,.item[data-open=true]{background:#ffffff12}.item[aria-checked=true],.item[aria-checked=true]:hover{background:hsla(0,0%,100%,.2);border-radius:8px}.parent{display:flex;align-items:center;justify-content:space-between;gap:10px}.parent[data-loading=true] small{color:#fff;font-variant-numeric:tabular-nums}.parent small{color:#aaa;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:104px}.head{padding:5px 10px;color:#a6a6a6;font-size:12px;overflow-wrap:anywhere}.sep{border-top:1px solid #ffffff16;margin:5px 0}.settings{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:50px;padding:7px 10px}.settings select,.settings input[type=number]{background:#1e1e1e;color:#fff;border:1px solid #555;border-radius:6px;padding:6px;max-width:150px}.settings input[type=range]{width:112px;accent-color:#fff}.position-value{min-width:40px;text-align:right;font-variant-numeric:tabular-nums;color:#aaa}.settings input[type=color]{width:34px;height:28px;background:none;border:0}.seg{display:flex;background:#222;border-radius:7px;padding:2px}.seg button,.smallbtn{background:transparent;border:0;padding:6px 9px;border-radius:5px}.seg button[aria-pressed=true],.smallbtn:hover{background:#444}.settings.cache-row{gap:8px}.cache-row>span{flex:none;white-space:nowrap}.cache-controls{display:flex;align-items:center;justify-content:flex-end;gap:8px;min-width:0}.memory-switch{position:relative;flex:none;width:44px;height:22px;padding:0;border:1px solid transparent;border-radius:100px;background:#52565e;transition:background-color .15s ease}.memory-switch::after{content:"";position:absolute;top:1px;left:1px;width:18px;height:18px;border-radius:50%;background:#fff;transition:transform .15s ease}.memory-switch[aria-checked=true]{background:#0d53ff}.memory-switch[aria-checked=true]::after{transform:translateX(22px)}@media(prefers-reduced-motion:reduce){.memory-switch,.memory-switch::after{transition:none}}.cache-size{color:#aaa;font-size:13px;font-variant-numeric:tabular-nums;white-space:nowrap;min-width:0;overflow:hidden;text-overflow:ellipsis}.cache-clear{flex:none;white-space:nowrap;word-break:keep-all;min-width:48px;padding:6px 10px;background:#303030;border:0;border-radius:6px;line-height:1.4}.cache-clear:hover{background:#444}.cache-clear:disabled{opacity:.5;cursor:default}.setting-head{display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #ffffff16;margin-bottom:4px}.setting-head button{background:none;border:0;padding:8px}.setting-head button:last-child{color:#aaa;font-size:12px}.shift{display:flex;align-items:center;gap:8px}.shift button{background:#303030;border:0;border-radius:100%;width:26px;height:26px}.shift input{width:74px;text-align:center}.dialog{width:min(660px,calc(100vw - 40px));max-height:80vh;padding:0;border:1px solid #555;border-radius:13px;background:#191919;color:#fff;box-shadow:0 16px 60px #0009;font:14px/1.5 system-ui,'Microsoft YaHei',sans-serif}.dialog::backdrop{background:#0008}.dialog-header,.dialog-footer{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:15px 20px;border-bottom:1px solid #ffffff20}.dialog-footer{border-bottom:0;border-top:1px solid #ffffff20}.dialog-header strong{font-size:17px}.dialog-header button,.nav button,.dialog-footer button{background:#303030;border:0;border-radius:6px;padding:8px 13px}.dialog-footer button.primary{background:#e8e8e8;color:#161616}.dialog-footer button:disabled{opacity:.4;cursor:default}.nav{display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding:12px 20px}.files{height:min(44vh,340px);overflow:auto;padding:0 16px;scrollbar-width:none;-ms-overflow-style:none}.files .item{border-radius:5px;display:flex;align-items:center;gap:10px}.files .item[aria-checked=true]{background:hsla(0,0%,100%,.2);border-radius:8px}.file-icon{color:#bbb;width:22px;text-align:center;flex:none}.file-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.dialog-status{color:#aaa;padding:8px 20px;font-size:12px}.selected-file{color:#bbb;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}@media(max-width:520px){.panel{gap:2px}.content{width:min(170px,calc(100vw - 16px))}.sub{width:210px}.settings{gap:5px}.parent small{max-width:55px}.parent[data-loading=true] small{max-width:84px}}
+    const menuMotionMs = 90;
+    function finishSubHide(sub) { clearTimeout(subHideTimer); sub.hidden = true; sub.inert = true; sub.classList.remove('visible', 'leaving'); sub.replaceChildren(); }
+    function hideSub(sub, animate) { clearTimeout(subHideTimer); sub.inert = true; if (sub.hidden)
+        return; if (!animate) {
+        finishSubHide(sub);
+        return;
+    } sub.classList.remove('visible'); sub.classList.add('leaving'); subHideTimer = setTimeout(() => finishSubHide(sub), menuMotionMs + 20); }
+    function setOpen(value) { const changed = open !== value; open = value; clearTimeout(closeTimer); if (!value)
+        menuPage = 'main'; if (host) {
+        const panel = host.shadowRoot.querySelector('.panel'), sub = host.shadowRoot.querySelector('.sub');
+        host.shadowRoot.querySelector('.trigger').setAttribute('aria-expanded', String(value));
+        if (value) {
+            clearTimeout(panelHideTimer);
+            panel.classList.remove('leaving');
+            panel.inert = false;
+            panel.hidden = false;
+            if (changed)
+                render();
+            void panel.offsetWidth;
+            panel.classList.add('visible');
+        }
+        else if (changed || host.hidden || !host.isConnected) {
+            clearTimeout(panelHideTimer);
+            panel.inert = true;
+            panel.classList.remove('visible');
+            const finish = () => { panel.hidden = true; panel.classList.remove('leaving'); finishSubHide(sub); if (session && host?.shadowRoot?.querySelector('.panel') === panel)
+                render(); };
+            if (panel.hidden || host.hidden || !host.isConnected)
+                finish();
+            else {
+                panel.classList.add('leaving');
+                panelHideTimer = setTimeout(finish, menuMotionMs + 20);
+            }
+        }
+    } if (value)
+        fitPanel(); if (value && active(session) && !session.meta && !session.metaPromise && !session.metaError && validHostSafe(session.url))
+        void metadata(session).catch(() => { }); }
+    function validHostSafe(url) { try {
+        return validHost(url);
+    }
+    catch {
+        return false;
+    } }
+    function closeDialog() { cloudOpen = false; cloudChoice = null; if (session) {
+        session.browseJob?.abort();
+        session.browsing = false;
+    } const d = host?.shadowRoot.querySelector('dialog'); if (d?.open)
+        d.close(); }
+    function openCloud(s) { cancelAuto(s); cloudChoice = null; cloudOpen = true; s.browsing = true; setOpen(false); render(); const d = host.shadowRoot.querySelector('dialog'); if (!d.open)
+        d.showModal(); void browse(s, null); }
+    // ---- 16. Menu construction and view rendering ----
+    function makeHost() {
+        const el = document.createElement('div');
+        el.id = HOST_ID;
+        el.dataset.qdsOwned = 'true';
+        const sh = el.attachShadow({ mode: 'open' });
+        sh.innerHTML = `<style>
+    :host([hidden]){display:none!important}
+    :host{position:relative;display:inline-flex;align-items:center;flex:none;font:14px/1.45 system-ui,'Microsoft YaHei',sans-serif;color:#fff;z-index:100;pointer-events:auto}
+    *{box-sizing:border-box}
+    button,select,input{font:inherit}
+    button{cursor:pointer;color:inherit}
+    button:focus-visible{outline:1px solid #bbb}
+    .trigger{background:none;border:0;padding:0 12px;height:32px;white-space:nowrap}
+    .trigger:hover{color:#fff}
+    .panel{position:absolute;bottom:79px;right:0;display:block;width:max-content;max-width:calc(100vw - 16px);color:#fff;transform-origin:bottom right;opacity:0;transform:scale(.96);transition:opacity .16s ease,transform .16s ease}
+    .panel.visible{opacity:1;transform:scale(1)}
+    .panel.leaving,.sub.leaving{pointer-events:none;transition-duration:.09s}
+    .panel[hidden],.sub[hidden]{display:none}
+    .pane{background:#151515;border:1px solid #ffffff18;border-radius:12px;box-shadow:0 6px 22px #0005;padding:7px;overflow:auto;max-height:var(--available,360px);scrollbar-width:none;-ms-overflow-style:none}
+    .pane::-webkit-scrollbar,.files::-webkit-scrollbar{display:none;width:0;height:0}
+    .content{width:min(224px,calc(100vw - 16px));flex:none}
+    .sub{position:absolute;top:0;left:100%;width:252px;max-width:none;flex:none;overscroll-behavior:contain;opacity:0;transform:translateX(-4px);transition:opacity .16s ease,transform .16s ease}
+    .sub[data-side=left]{transform:translateX(4px)}
+    .sub.visible,.sub[data-side=left].visible{opacity:1;transform:translateX(0)}
+    @media(prefers-reduced-motion:reduce){.panel,.sub{transition:none}
+    }
+    .content.settings-page{width:min(350px,calc(100vw - 16px))}
+    .item{display:block;width:100%;padding:10px 12px;background:transparent;border:0;color:#fff;text-align:left;border-radius:6px;white-space:normal;overflow-wrap:anywhere}
+    .item:hover,.item[data-open=true]{background:#ffffff12}
+    .item[aria-checked=true],.item[aria-checked=true]:hover{background:hsla(0,0%,100%,.2);border-radius:8px}
+    .parent{display:flex;align-items:center;justify-content:space-between;gap:10px}
+    .parent[data-loading=true] small{color:#fff;font-variant-numeric:tabular-nums}
+    .parent small{color:#aaa;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:104px}
+    .head{padding:5px 10px;color:#a6a6a6;font-size:12px;overflow-wrap:anywhere}
+    .sep{border-top:1px solid #ffffff16;margin:5px 0}
+    .settings{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:50px;padding:7px 10px}
+    .settings select,.settings input[type=number]{background:#1e1e1e;color:#fff;border:1px solid #555;border-radius:6px;padding:6px;max-width:150px}
+    .settings input[type=range]{width:112px;accent-color:#fff}
+    .position-value{min-width:40px;text-align:right;font-variant-numeric:tabular-nums;color:#aaa}
+    .settings input[type=color]{width:34px;height:28px;background:none;border:0}
+    .seg{display:flex;background:#222;border-radius:7px;padding:2px}
+    .seg button,.smallbtn{background:transparent;border:0;padding:6px 9px;border-radius:5px}
+    .seg button[aria-pressed=true],.smallbtn:hover{background:#444}
+    .settings.cache-row{gap:8px}
+    .cache-row>span{flex:none;white-space:nowrap}
+    .cache-controls{display:flex;align-items:center;justify-content:flex-end;gap:8px;min-width:0}
+    .memory-switch{position:relative;flex:none;width:44px;height:22px;padding:0;border:1px solid transparent;border-radius:100px;background:#52565e;transition:background-color .15s ease}
+    .memory-switch::after{content:"";position:absolute;top:1px;left:1px;width:18px;height:18px;border-radius:50%;background:#fff;transition:transform .15s ease}
+    .memory-switch[aria-checked=true]{background:#0d53ff}
+    .memory-switch[aria-checked=true]::after{transform:translateX(22px)}
+    @media(prefers-reduced-motion:reduce){.memory-switch,.memory-switch::after{transition:none}
+    }
+    .cache-size{color:#aaa;font-size:13px;font-variant-numeric:tabular-nums;white-space:nowrap;min-width:0;overflow:hidden;text-overflow:ellipsis}
+    .cache-clear{flex:none;white-space:nowrap;word-break:keep-all;min-width:48px;padding:6px 10px;background:#303030;border:0;border-radius:6px;line-height:1.4}
+    .cache-clear:hover{background:#444}
+    .cache-clear:disabled{opacity:.5;cursor:default}
+    .setting-head{display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #ffffff16;margin-bottom:4px}
+    .setting-head button{background:none;border:0;padding:8px}
+    .setting-head button:last-child{color:#aaa;font-size:12px}
+    .shift{display:flex;align-items:center;gap:8px}
+    .shift button{background:#303030;border:0;border-radius:100%;width:26px;height:26px}
+    .shift input{width:74px;text-align:center}
+    .dialog{width:min(660px,calc(100vw - 40px));max-height:80vh;padding:0;border:1px solid #555;border-radius:13px;background:#191919;color:#fff;box-shadow:0 16px 60px #0009;font:14px/1.5 system-ui,'Microsoft YaHei',sans-serif}
+    .dialog::backdrop{background:#0008}
+    .dialog-header,.dialog-footer{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:15px 20px;border-bottom:1px solid #ffffff20}
+    .dialog-footer{border-bottom:0;border-top:1px solid #ffffff20}
+    .dialog-header strong{font-size:17px}
+    .dialog-header button,.nav button,.dialog-footer button{background:#303030;border:0;border-radius:6px;padding:8px 13px}
+    .dialog-footer button.primary{background:#e8e8e8;color:#161616}
+    .dialog-footer button:disabled{opacity:.4;cursor:default}
+    .nav{display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding:12px 20px}
+    .files{height:min(44vh,340px);overflow:auto;padding:0 16px;scrollbar-width:none;-ms-overflow-style:none}
+    .files .item{border-radius:5px;display:flex;align-items:center;gap:10px}
+    .files .item[aria-checked=true]{background:hsla(0,0%,100%,.2);border-radius:8px}
+    .file-icon{color:#bbb;width:22px;text-align:center;flex:none}
+    .file-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .dialog-status{color:#aaa;padding:8px 20px;font-size:12px}
+    .selected-file{color:#bbb;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+    @media(max-width:520px){.panel{gap:2px}
+    .content{width:min(170px,calc(100vw - 16px))}
+    .sub{width:210px}
+    .settings{gap:5px}
+    .parent small{max-width:55px}
+    .parent[data-loading=true] small{max-width:84px}
+    }
+    
     </style><button type="button" class="trigger" aria-expanded="false">字幕</button><div class="panel" hidden inert><div class="pane content"></div><div class="pane sub" hidden inert></div></div><input type="file" class="file" accept=".srt,.vtt,.ass,.ssa" multiple hidden><dialog class="dialog" aria-label="选择网盘字幕"><div class="dialog-header"><strong>选择网盘字幕</strong><button class="close-dialog" aria-label="关闭">×</button></div><div class="nav"></div><div class="files"></div><div class="dialog-status" role="status"></div><div class="dialog-footer"><div class="selected-file">未选择文件</div><button class="cancel-dialog">取消</button><button class="primary confirm-dialog" disabled>导入字幕</button></div></dialog>`;
-        for(const type of ['click','dblclick','pointerdown','pointerup','mousedown','mouseup','keydown','keyup'])el.addEventListener(type,e=>e.stopPropagation());
-        sh.querySelector('.trigger').onclick=()=>setOpen(true);el.addEventListener('mouseenter',()=>{clearTimeout(closeTimer);if(!cloudOpen)setOpen(true);});el.addEventListener('mouseleave',()=>{if(!cloudOpen)closeTimer=setTimeout(()=>setOpen(false),220);});sh.addEventListener('keydown',e=>{if(e.key==='Escape'&&!cloudOpen)setOpen(false);});sh.querySelector('.file').onchange=e=>{const s=session;if(s)void localFiles(s,[...e.target.files]);e.target.value='';};
-        sh.querySelector('.content').addEventListener('scroll',fitPanel,{passive:true});const d=sh.querySelector('dialog');d.addEventListener('cancel',e=>{e.preventDefault();closeDialog();});d.addEventListener('close',()=>{if(cloudOpen)closeDialog();});sh.querySelector('.close-dialog').onclick=sh.querySelector('.cancel-dialog').onclick=closeDialog;sh.querySelector('.confirm-dialog').onclick=()=>{const f=cloudChoice,s=session;if(f&&s){closeDialog();void loadCloud(s,f);}};return el;}
-    function renderCloud(s){if(!host||!cloudOpen)return;const sh=host.shadowRoot,nav=sh.querySelector('.nav'),files=sh.querySelector('.files'),scroll=files.scrollTop;nav.replaceChildren();files.replaceChildren();const navbtn=(label,fn)=>{const b=node('button','',label);b.disabled=s.browseLoading;b.onclick=()=>{cloudChoice=null;fn();};nav.append(b);};navbtn('网盘根目录',()=>void browse(s,'0'));navbtn('视频所在目录',()=>void browse(s,null));if(s.folder&&s.folder!=='0')navbtn('返回上一级',()=>void browse(s,null,true));
-        const row=(f)=>{const dir=f.dir||f.file_type===0;const b=button('',()=>{if(dir){cloudChoice=null;void browse(s,f.fid);}else{cloudChoice=f;renderCloud(s);}},cloudChoice?.fid===f.fid);b.append(node('span','file-icon',dir?'▰':'▤'),node('span','file-title',f.file_name));b.title=f.file_name;if(!dir)b.ondblclick=()=>{cloudChoice=f;closeDialog();void loadCloud(s,f);};files.append(b);};
-        if(s.browseLoading)files.append(node('div','head','正在读取目录…'));else{if(s.matches.length){files.append(node('div','head','同名字幕'));s.matches.forEach(row);}const rest=s.files.filter(f=>!s.matches.some(x=>x.fid===f.fid));if(rest.length){files.append(node('div','head','目录与字幕文件'));rest.forEach(row);}if(!s.files.length)files.append(node('div','head','此目录没有可用字幕文件'));}files.scrollTop=scroll;sh.querySelector('.dialog-status').textContent=s.status;sh.querySelector('.selected-file').textContent=cloudChoice?.file_name||'未选择文件';sh.querySelector('.confirm-dialog').disabled=!cloudChoice||s.browseLoading;}
-    function renderSettings(s,p){const header=node('div','setting-head'),back=node('button','','‹ 字幕设置'),reset=node('button','','恢复默认设置 ↻');back.onclick=()=>{menuPage='main';render();};reset.onclick=()=>{const changed=s.offset!==0;prefs={...defaults};s.offset=0;applyStyle(s);if(changed)refreshCues(s);else updateConversion(s);render();};header.append(back,reset);p.append(header);
-        const row=(label,control)=>{const r=node('div','settings');r.append(node('span','',label),control);p.append(r);};const select=(opts,value,change)=>{const x=node('select');for(const [val,label] of opts){const o=node('option','',label);o.value=val;x.append(o);}x.value=value;x.onchange=()=>change(x.value);return x;};
-        const color=node('input');color.type='color';color.value=prefs.color;color.setAttribute('aria-label','字幕颜色');color.oninput=()=>{prefs.color=color.value;applyStyle(s);};row('字幕颜色',color);
-        const positionSlider=(key,label)=>{const control=node('div','shift position-control'),slider=node('input'),pct=node('span','position-value',prefs[key]+'%');slider.type='range';slider.min=0;slider.max=100;slider.step=1;slider.value=prefs[key];slider.setAttribute('aria-label',label);slider.oninput=()=>{prefs[key]=clampPercent(+slider.value);pct.textContent=prefs[key]+'%';applyStyle(s);};control.append(slider,pct);row(label,control);};
-        positionSlider('x','水平位置');positionSlider('y','垂直位置');
-        const seg=node('div','seg');for(const [v,n] of [['small','小'],['normal','标准'],['large','大'],['huge','极大']]){const b=node('button','',n);b.setAttribute('aria-pressed',String(prefs.size===v));b.onclick=()=>{prefs.size=v;applyStyle(s);for(const x of seg.children)x.setAttribute('aria-pressed',String(x===b));};seg.append(b);}row('字幕大小',seg);
-        const opacity=node('div','shift'),slider=node('input'),pct=node('span','',prefs.opacity+'%');slider.type='range';slider.min=0;slider.max=100;slider.value=prefs.opacity;slider.setAttribute('aria-label','背景透明度');slider.oninput=()=>{prefs.opacity=+slider.value;pct.textContent=prefs.opacity+'%';applyStyle(s);};opacity.append(slider,pct);row('背景透明度',opacity);
-        const shift=node('div','shift'),minus=node('button','','−'),plus=node('button','','+'),input=node('input');input.type='number';input.step='.1';input.min=-120;input.max=120;input.value=s.offset.toFixed(2);input.setAttribute('aria-label','偏移时间（秒）');const change=v=>{s.offset=Math.max(-120,Math.min(120,Math.round(v*100)/100));input.value=s.offset.toFixed(2);refreshCues(s);};minus.onclick=()=>change(s.offset-.1);plus.onclick=()=>change(s.offset+.1);input.onchange=()=>change(Number(input.value)||0);shift.append(minus,input,plus);row('偏移时间（秒）',shift);
-        row('外挂编码',select(['auto','utf-8','gb18030','utf-16le','utf-16be','big5'].map(x=>[x,x==='auto'?'自动检测':x]),s.encoding,v=>{s.encoding=v;const f=s.local.get(s.selection)||s.cloud.get(s.selection);if(f)void external(s,f.name,f.bytes,s.selection,null,false).catch(e=>status(s,e.message));}));
-        const memory=node('div','cache-controls'),memoryMode=node('button','memory-switch');memoryMode.type='button';memoryMode.setAttribute('role','switch');memoryMode.setAttribute('aria-label','字幕记忆');memoryMode.setAttribute('aria-checked',String(choices.enabled));memoryMode.title='记忆当前视频的字幕选择';memoryMode.onclick=()=>{choices.enabled=!choices.enabled;choiceEpoch++;persistChoices();memoryMode.setAttribute('aria-checked',String(choices.enabled));};const forget=node('button','cache-clear','清除');forget.type='button';forget.setAttribute('aria-label','清除字幕选择记忆');forget.title='清除视频字幕选择，不清除字幕缓存';forget.onclick=()=>{if(!confirm('清除所有视频字幕选择记录？'))return;choices={enabled:choices.enabled,videos:{}};choiceEpoch++;persistChoices();};memory.append(memoryMode,forget);row('字幕记忆',memory);
-        const cacheRow=node('div','settings cache-row'),cacheControls=node('div','cache-controls'),cacheSize=node('span','cache-size','读取中…'),clearCache=node('button','cache-clear','清空');
-        clearCache.type='button';clearCache.setAttribute('aria-label','清空字幕缓存');cacheSize.setAttribute('aria-live','polite');cacheControls.append(cacheSize,clearCache);cacheRow.append(node('span','','字幕缓存'),cacheControls);p.append(cacheRow);
-        const formatCache=bytes=>bytes===0?'0 B':bytes<1024?`${bytes} B`:bytes<MiB?`${(bytes/1024).toFixed(1)} KiB`:`${(bytes/MiB).toFixed(1)} MiB`;
-        const showCache=async()=>{const x=await diskStats();if(!cacheSize.isConnected)return;cacheSize.textContent=x?formatCache(x.bytes):'不可用';cacheSize.title=x?`已用 ${formatCache(x.bytes)} / ${DISK_LIMIT/MiB} MiB · ${x.assets} 个媒体版本`:'本地字幕缓存不可用';};void showCache();
-        clearCache.onclick=async()=>{if(!confirm('清空本地内嵌字幕缓存？当前已显示字幕不受影响。'))return;clearCache.disabled=true;const ok=await diskClear();if(ok&&session)session.diskAsset=null;clearCache.disabled=false;await showCache();if(!ok){cacheSize.textContent='清理失败';cacheSize.title='清理本地字幕缓存失败';}};
+        for (const type of ['click', 'dblclick', 'pointerdown', 'pointerup', 'mousedown', 'mouseup', 'keydown', 'keyup'])
+            el.addEventListener(type, e => e.stopPropagation());
+        sh.querySelector('.trigger').onclick = () => setOpen(true);
+        el.addEventListener('mouseenter', () => { clearTimeout(closeTimer); if (!cloudOpen)
+            setOpen(true); });
+        el.addEventListener('mouseleave', () => { if (!cloudOpen)
+            closeTimer = setTimeout(() => { if (!cloudOpen && !el.matches(':hover'))
+                setOpen(false); }, 220); });
+        sh.addEventListener('keydown', e => { if (e.key === 'Escape' && !cloudOpen)
+            setOpen(false); });
+        sh.querySelector('.file').onchange = e => { const s = session; if (s)
+            void localFiles(s, [...e.target.files]); e.target.value = ''; };
+        sh.querySelector('.content').addEventListener('scroll', fitPanel, { passive: true });
+        const d = sh.querySelector('dialog');
+        d.addEventListener('cancel', e => { e.preventDefault(); closeDialog(); });
+        d.addEventListener('close', () => { if (cloudOpen)
+            closeDialog(); });
+        sh.querySelector('.close-dialog').onclick = sh.querySelector('.cancel-dialog').onclick = closeDialog;
+        sh.querySelector('.confirm-dialog').onclick = () => { const f = cloudChoice, s = session; if (f && s) {
+            closeDialog();
+            void loadCloud(s, f);
+        } };
+        return el;
     }
-
-    function render(){if(!host||!session)return;const s=session,sh=host.shadowRoot,p=sh.querySelector('.content'),sub=sh.querySelector('.sub'),panel=sh.querySelector('.panel'),scroll=sub.scrollTop,mainScroll=p.dataset.page===menuPage?p.scrollTop:0;if(!open&&panel.classList.contains('leaving')){renderCloud(s);return;}const wantsSub=['embedded','external','conversion'].includes(menuPage);const entering=wantsSub&&(sub.hidden||sub.classList.contains('leaving'));p.replaceChildren();if(wantsSub){clearTimeout(subHideTimer);sub.classList.remove('leaving');sub.hidden=false;sub.inert=false;sub.replaceChildren();}else if(!sub.classList.contains('leaving'))hideSub(sub,open&&!panel.hidden);p.classList.toggle('settings-page',menuPage==='settings');p.dataset.page=menuPage;const current=s.selection?.startsWith('embedded:')?s.meta?.tracks.find(t=>'embedded:'+t.id===s.selection):null;const ext=s.local.get(s.selection)||s.cloud.get(s.selection);
-        if(menuPage==='settings'){renderSettings(s,p);}else{const parent=(label,kind,value)=>{const b=button('',()=>{if(menuPage!==kind){menuPage=kind;render();}});b.classList.add('parent');b.dataset.open=String(menuPage===kind);b.dataset.kind=kind;b.dataset.value=value||'';b.append(node('span','',label),node('small','',value?value+' ›':'›'));b.onmouseenter=()=>{if(menuPage!==kind){menuPage=kind;render();}};p.append(b);};parent('内嵌字幕','embedded',current?title(current):'');parent('外挂字幕','external',ext?.name||'');parent('繁简转换','conversion',({original:'原始字幕',simplified:'简体',traditional:'繁体'})[prefs.conversion]);p.append(node('div','sep'),button('字幕设置 ›',()=>{menuPage='settings';render();}),button('关闭字幕',()=>closeByUser(s),!s.selection));}
-        if(menuPage==='embedded'){if(s.meta){if(s.failedWindows?.size)sub.append(button('重试加载字幕',()=>retryWindow(s)),node('div','sep'));for(const t of s.meta.tracks){const b=button(title(t)+(t.codec!=='tx3g'?`（${t.codec} 暂不支持）`:''),()=>void embedded(s,t.id),s.selection===`embedded:${t.id}`);b.title=title(t);b.dataset.trackId=t.id;sub.append(b);}if(!s.meta.tracks.length)sub.append(node('div','head','无内嵌字幕'));}else sub.append(button('检测 / 重试内嵌字幕',()=>void metadata(s).catch(()=>{})));}
-        if(menuPage==='external'){if(s.cloudRetry)sub.append(button('重试网盘字幕',()=>void loadCloud(s,s.cloudRetry)),node('div','sep'));sub.append(button('从本地导入…',()=>sh.querySelector('.file').click()),button('从网盘导入…',()=>openCloud(s)));if(s.local.size||s.cloud.size)sub.append(node('div','sep'));for(const [key,f] of [...s.local,...s.cloud])sub.append(button(f.name,()=>void external(s,f.name,f.bytes,key).catch(e=>status(s,e.message)),s.selection===key));}
-        if(menuPage==='conversion'){for(const [mode,label] of [['original','原始字幕'],['simplified','转换为简体'],['traditional','转换为繁体']])sub.append(button(label,()=>{prefs.conversion=mode;updateConversion(s);applyStyle(s);render();},prefs.conversion===mode));}
-        p.scrollTop=mainScroll;sub.scrollTop=scroll;sh.querySelector('.trigger').textContent='字幕';sh.querySelector('.trigger').title=s.status||'';applyStyle(s,false);renderCloud(s);showProgress(s);fitPanel();if(wantsSub){if(entering)void sub.offsetWidth;sub.classList.add('visible');}}
-    function findAnchor(player,fs){const visible=e=>e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0;const bar=player.querySelector('.vjs-control-bar');const roots=[bar,player];let parent=player.parentElement;for(let i=0;parent&&i<4;i++,parent=parent.parentElement)roots.push(parent);if(fs)roots.push(fs);
-        for(const label of ['选集','倍速'])for(const root of roots){if(!root||(fs&&!fs.contains(root)))continue;const leaves=[...root.querySelectorAll('button,[role="button"],span,div,a')].filter(e=>e.textContent.trim()===label&&visible(e)&&![...e.children].some(c=>c.textContent.trim()===label&&visible(c)));for(const leaf of leaves){let control=leaf.closest('button,[role="button"],a');if(control&&!root.contains(control))control=null;if(!control){control=leaf;while(control.parentElement&&control.parentElement!==root&&control.parentElement.textContent.trim()===label)control=control.parentElement;}if(bar?.contains(control)){while(control.parentElement!==bar&&control.parentElement&&bar.contains(control.parentElement)&&control.parentElement.textContent.trim()===label)control=control.parentElement;}if(control.parentElement&&visible(control.parentElement))return control;}}
-        if(bar&&visible(bar))return bar.querySelector('.vjs-playback-rate,.vjs-fullscreen-control')||null;return null;}
-    function place(s){const v=s.video,player=v.closest('.video-js')||v.parentElement,fs=document.fullscreenElement;
-        if(!player||fs===v){if(host){host.hidden=true;setOpen(false);}showProgress(s);return;}
-        if(!host){host=makeHost();render();}
-        const scope=fs&&fs.contains(v)?fs:null;const anchor=findAnchor(player,scope);
-        const bar=player.querySelector('.vjs-control-bar')||(scope&&scope.querySelector('.vjs-control-bar'));
-        const target=anchor&&(!scope||scope.contains(anchor))?anchor:null;
-        if(target){host.style.cssText='position:relative;display:inline-flex;align-items:center;flex:none;';if(host.parentElement!==target.parentElement||host.nextElementSibling!==target)target.parentElement.insertBefore(host,target);host.hidden=false;}
-        else if(bar&&(!scope||scope.contains(bar))){const next=bar.querySelector('.vjs-playback-rate,.vjs-fullscreen-control');host.style.cssText='position:relative;display:inline-flex;align-items:center;flex:none;';if(next&&next.parentElement===bar){if(host.parentElement!==bar||host.nextElementSibling!==next)bar.insertBefore(host,next);}else if(host.parentElement!==bar)bar.append(host);host.hidden=false;}
-        else{host.hidden=true;if(open)setOpen(false);}
-        // Do not create a floating fallback: controls must follow the player's own visibility.
+    function renderCloud(s) {
+        if (!host || !cloudOpen)
+            return;
+        const sh = host.shadowRoot, nav = sh.querySelector('.nav'), files = sh.querySelector('.files'), scroll = files.scrollTop;
+        nav.replaceChildren();
+        files.replaceChildren();
+        const navbtn = (label, fn) => { const b = node('button', '', label); b.disabled = s.browseLoading; b.onclick = () => { cloudChoice = null; fn(); }; nav.append(b); };
+        navbtn('网盘根目录', () => void browse(s, '0'));
+        navbtn('视频所在目录', () => void browse(s, null));
+        if (s.folder && s.folder !== '0')
+            navbtn('返回上一级', () => void browse(s, null, true));
+        const row = (f) => { const dir = f.dir || f.file_type === 0 || f.file_type === '0'; const b = button('', () => { if (dir) {
+            cloudChoice = null;
+            void browse(s, f.fid);
+        }
+        else {
+            cloudChoice = f;
+            renderCloud(s);
+        } }, cloudChoice?.fid === f.fid); b.append(node('span', 'file-icon', dir ? '▰' : '▤'), node('span', 'file-title', f.file_name)); b.title = f.file_name; if (!dir)
+            b.ondblclick = () => { cloudChoice = f; closeDialog(); void loadCloud(s, f); }; files.append(b); };
+        if (s.browseLoading)
+            files.append(node('div', 'head', '正在读取目录…'));
+        else {
+            if (s.matches.length) {
+                files.append(node('div', 'head', '同名字幕'));
+                s.matches.forEach(row);
+            }
+            const rest = s.files.filter(f => !s.matches.some(x => x.fid === f.fid));
+            if (rest.length) {
+                files.append(node('div', 'head', '目录与字幕文件'));
+                rest.forEach(row);
+            }
+            if (!s.files.length)
+                files.append(node('div', 'head', '此目录没有可用字幕文件'));
+        }
+        files.scrollTop = scroll;
+        sh.querySelector('.dialog-status').textContent = s.status;
+        sh.querySelector('.selected-file').textContent = cloudChoice?.file_name || '未选择文件';
+        sh.querySelector('.confirm-dialog').disabled = !cloudChoice || s.browseLoading;
+    }
+    function toggleControl(label, checked, title, change) {
+        const b = node('button', 'memory-switch');
+        b.type = 'button';
+        b.setAttribute('role', 'switch');
+        b.setAttribute('aria-label', label);
+        b.setAttribute('aria-checked', String(checked));
+        b.title = title;
+        b.onclick = () => { const next = b.getAttribute('aria-checked') !== 'true'; change(next); b.setAttribute('aria-checked', String(next)); };
+        return b;
+    }
+    function renderSettings(s, p) {
+        const header = node('div', 'setting-head'), back = node('button', '', '‹ 字幕设置'), reset = node('button', '', '恢复默认设置 ↻');
+        back.onclick = () => { menuPage = 'main'; render(); };
+        reset.onclick = () => { const changed = s.offset !== 0; prefs = { ...defaults }; s.offset = 0; applyStyle(s); if (changed)
+            refreshCues(s);
+        else
+            updateConversion(s); render(); };
+        header.append(back, reset);
+        p.append(header);
+        const row = (label, control) => { const r = node('div', 'settings'); r.append(node('span', '', label), control); p.append(r); };
+        const select = (opts, value, change) => { const x = node('select'); for (const [val, label] of opts) {
+            const o = node('option', '', label);
+            o.value = val;
+            x.append(o);
+        } x.value = value; x.onchange = () => change(x.value); return x; };
+        const color = node('input');
+        color.type = 'color';
+        color.value = prefs.color;
+        color.setAttribute('aria-label', '字幕颜色');
+        color.oninput = () => { prefs.color = color.value; applyStyle(s); };
+        row('字幕颜色', color);
+        const positionSlider = (key, label) => { const control = node('div', 'shift position-control'), slider = node('input'), pct = node('span', 'position-value', prefs[key] + '%'); slider.type = 'range'; slider.min = 0; slider.max = 100; slider.step = 1; slider.value = prefs[key]; slider.setAttribute('aria-label', label); slider.oninput = () => { prefs[key] = clampPercent(+slider.value); pct.textContent = prefs[key] + '%'; applyStyle(s); }; control.append(slider, pct); row(label, control); };
+        positionSlider('x', '水平位置');
+        positionSlider('y', '垂直位置');
+        const seg = node('div', 'seg');
+        for (const [v, n] of [['small', '小'], ['normal', '标准'], ['large', '大'], ['huge', '极大']]) {
+            const b = node('button', '', n);
+            b.setAttribute('aria-pressed', String(prefs.size === v));
+            b.onclick = () => { prefs.size = v; applyStyle(s); for (const x of seg.children)
+                x.setAttribute('aria-pressed', String(x === b)); };
+            seg.append(b);
+        }
+        row('字幕大小', seg);
+        const opacity = node('div', 'shift'), slider = node('input'), pct = node('span', '', prefs.opacity + '%');
+        slider.type = 'range';
+        slider.min = 0;
+        slider.max = 100;
+        slider.value = prefs.opacity;
+        slider.setAttribute('aria-label', '背景透明度');
+        slider.oninput = () => { prefs.opacity = +slider.value; pct.textContent = prefs.opacity + '%'; applyStyle(s); };
+        opacity.append(slider, pct);
+        row('背景透明度', opacity);
+        const shift = node('div', 'shift'), minus = node('button', '', '−'), plus = node('button', '', '+'), input = node('input');
+        input.type = 'number';
+        input.step = '.1';
+        input.min = -120;
+        input.max = 120;
+        input.value = s.offset.toFixed(2);
+        input.setAttribute('aria-label', '偏移时间（秒）');
+        const change = v => { s.offset = Math.max(-120, Math.min(120, Math.round(v * 100) / 100)); input.value = s.offset.toFixed(2); refreshCues(s); };
+        minus.onclick = () => change(s.offset - .1);
+        plus.onclick = () => change(s.offset + .1);
+        input.onchange = () => change(Number(input.value) || 0);
+        shift.append(minus, input, plus);
+        row('偏移时间（秒）', shift);
+        row('外挂编码', select(['auto', 'utf-8', 'gb18030', 'utf-16le', 'utf-16be', 'big5'].map(x => [x, x === 'auto' ? '自动检测' : x]), s.encoding, v => { s.encoding = v; const f = s.local.get(s.selection) || s.cloud.get(s.selection); if (f)
+            void external(s, f.name, f.bytes, s.selection, null, false).catch(e => status(s, e.message)); }));
+        const memory = node('div', 'cache-controls'), memoryMode = toggleControl('字幕记忆', choices.enabled, '记忆当前视频的字幕选择', next => { choices.enabled = next; choiceEpoch++; persistChoices(); });
+        const forget = node('button', 'cache-clear', '清除');
+        forget.type = 'button';
+        forget.setAttribute('aria-label', '清除字幕选择记忆');
+        forget.title = '清除视频字幕选择，不清除字幕缓存';
+        forget.onclick = () => { if (!confirm('清除所有视频字幕选择记录？'))
+            return; choices = { enabled: choices.enabled, videos: {} }; choiceEpoch++; persistChoices(); };
+        memory.append(memoryMode, forget);
+        row('字幕记忆', memory);
+        const autoMode = toggleControl('自动匹配外挂字幕', prefs.autoMatch, '打开视频时查找同目录字幕，仅唯一匹配时自动加载', next => { prefs.autoMatch = next; if (!next)
+            cancelAuto(s); applyStyle(s); });
+        row('自动匹配外挂字幕', autoMode);
+        const cacheRow = node('div', 'settings cache-row'), cacheControls = node('div', 'cache-controls'), cacheSize = node('span', 'cache-size', '读取中…'), clearCache = node('button', 'cache-clear', '清空');
+        clearCache.type = 'button';
+        clearCache.setAttribute('aria-label', '清空字幕缓存');
+        cacheSize.setAttribute('aria-live', 'polite');
+        cacheControls.append(cacheSize, clearCache);
+        cacheRow.append(node('span', '', '字幕缓存'), cacheControls);
+        p.append(cacheRow);
+        const formatCache = bytes => bytes === 0 ? '0 B' : bytes < 1024 ? `${bytes} B` : bytes < MiB ? `${(bytes / 1024).toFixed(1)} KiB` : `${(bytes / MiB).toFixed(1)} MiB`;
+        const showCache = async () => { const x = await diskStats(); if (!cacheSize.isConnected)
+            return; cacheSize.textContent = x ? formatCache(x.bytes) : '不可用'; cacheSize.title = x ? `已用 ${formatCache(x.bytes)} / ${DISK_LIMIT / MiB} MiB · ${x.assets} 个媒体版本` : '本地字幕缓存不可用'; };
+        void showCache();
+        clearCache.onclick = async () => { if (!confirm('清空本地内嵌字幕缓存？当前已显示字幕不受影响。'))
+            return; clearCache.disabled = true; const ok = await diskClear(); if (ok && session)
+            session.diskAsset = null; clearCache.disabled = false; await showCache(); if (!ok) {
+            cacheSize.textContent = '清理失败';
+            cacheSize.title = '清理本地字幕缓存失败';
+        } };
+    }
+    function renderMain(s, p) {
+        const current = s.selection?.startsWith('embedded:') ? s.meta?.tracks.find(t => 'embedded:' + t.id === s.selection) : null;
+        const ext = s.local.get(s.selection) || s.cloud.get(s.selection);
+        const parent = (label, kind, value) => { const b = button('', () => { if (menuPage !== kind) {
+            menuPage = kind;
+            render();
+        } }); b.classList.add('parent'); b.dataset.open = String(menuPage === kind); b.dataset.kind = kind; b.dataset.value = value || ''; b.append(node('span', '', label), node('small', '', value ? value + ' ›' : '›')); b.onmouseenter = () => { if (menuPage !== kind) {
+            menuPage = kind;
+            render();
+        } }; p.append(b); };
+        parent('内嵌字幕', 'embedded', current ? title(current) : '');
+        parent('外挂字幕', 'external', ext?.name || '');
+        parent('繁简转换', 'conversion', ({ original: '原始字幕', simplified: '简体', traditional: '繁体' })[prefs.conversion]);
+        p.append(node('div', 'sep'), button('字幕设置 ›', () => { menuPage = 'settings'; render(); }), button('关闭字幕', () => closeByUser(s), !s.selection));
+    }
+    function renderEmbedded(s, sub) {
+        if (s.meta) {
+            if (s.failedWindows?.size)
+                sub.append(button('重试加载字幕', () => retryWindow(s)), node('div', 'sep'));
+            for (const t of s.meta.tracks) {
+                const b = button(title(t) + (t.codec !== 'tx3g' ? `（${t.codec} 暂不支持）` : ''), () => void embedded(s, t.id), s.selection === `embedded:${t.id}`);
+                b.title = title(t);
+                b.dataset.trackId = t.id;
+                sub.append(b);
+            }
+            if (!s.meta.tracks.length)
+                sub.append(node('div', 'head', '无内嵌字幕'));
+        }
+        else
+            sub.append(button('检测 / 重试内嵌字幕', () => { if (active(s))
+                void metadata(s).catch(() => { }); }));
+    }
+    function renderExternal(s, sub, sh) {
+        if (s.cloudRetry)
+            sub.append(button('重试网盘字幕', () => void loadCloud(s, s.cloudRetry)), node('div', 'sep'));
+        sub.append(button('从本地导入…', () => { cancelAuto(s); sh.querySelector('.file').click(); }), button('从网盘导入…', () => openCloud(s)));
+        if (s.local.size || s.cloud.size)
+            sub.append(node('div', 'sep'));
+        for (const [key, f] of [...s.local, ...s.cloud])
+            sub.append(button(f.name, () => { s.localImport?.abort(); cancelAuto(s); void external(s, f.name, f.bytes, key).catch(e => status(s, e.message)); }, s.selection === key));
+        if (s.directoryCandidates === null && validFid(s.fid)) {
+            if (s.directoryError) {
+                sub.append(node('div', 'sep'), button('重试读取同目录字幕', () => { void ensureDirectorySubtitles(s, true).catch(() => {}); render(); }));
+            }
+            else {
+                if (!s.directoryPromise) void ensureDirectorySubtitles(s).catch(() => {});
+                sub.append(node('div', 'sep'), node('div', 'head', '正在读取同目录字幕…'));
+            }
+        }
+        const candidates = (s.directoryCandidates || s.autoCandidates).filter(f => !s.cloud.has('cloud:' + f.fid));
+        if (candidates.length) {
+            sub.append(node('div', 'sep'), node('div', 'head', '同目录字幕'));
+            for (const f of candidates) {
+                const b = button(f.file_name, () => void loadCloud(s, f), s.selection === 'cloud:' + f.fid);
+                b.title = f.file_name;
+                b.dataset.directoryFid = f.fid;
+                sub.append(b);
+            }
+        }
+    }
+    function renderConversion(s, sub) {
+        for (const [mode, label] of [['original', '原始字幕'], ['simplified', '转换为简体'], ['traditional', '转换为繁体']])
+            sub.append(button(label, () => { prefs.conversion = mode; updateConversion(s); applyStyle(s); render(); }, prefs.conversion === mode));
+    }
+    const submenuViews = { embedded: renderEmbedded, external: renderExternal, conversion: renderConversion };
+    function render() {
+        if (!host || !session)
+            return;
+        const s = session, sh = host.shadowRoot;
+        const p = sh.querySelector('.content'), sub = sh.querySelector('.sub'), panel = sh.querySelector('.panel');
+        const scroll = sub.dataset.page === menuPage ? sub.scrollTop : 0;
+        const mainScroll = p.dataset.page === menuPage ? p.scrollTop : 0;
+        if (!open && panel.classList.contains('leaving')) {
+            renderCloud(s);
+            return;
+        }
+        const view = submenuViews[menuPage];
+        const entering = !!view && (sub.hidden || sub.classList.contains('leaving'));
+        p.replaceChildren();
+        if (view) {
+            clearTimeout(subHideTimer);
+            sub.classList.remove('leaving');
+            sub.hidden = false;
+            sub.inert = false;
+            sub.replaceChildren();
+        }
+        else if (!sub.classList.contains('leaving'))
+            hideSub(sub, open && !panel.hidden);
+        p.classList.toggle('settings-page', menuPage === 'settings');
+        p.dataset.page = menuPage;
+        sub.dataset.page = menuPage;
+        if (menuPage === 'settings')
+            renderSettings(s, p);
+        else
+            renderMain(s, p);
+        if (view)
+            view(s, sub, sh);
+        p.scrollTop = mainScroll;
+        sub.scrollTop = scroll;
+        sh.querySelector('.trigger').title = s.status || '';
+        renderCloud(s);
+        showProgress(s);
+        fitPanel();
+        if (view) {
+            if (entering)
+                void sub.offsetWidth;
+            sub.classList.add('visible');
+        }
+    }
+    // ---- 17. Control mounting and playback reconciliation ----
+    const NATIVE_CONTROL = '[class*="Toolbar--subtitles-box--"]';
+    const NATIVE_FOOTER = '[class*="Toolbar--foot-toolba-box--"]';
+    const NATIVE_MARK = 'data-qds-native-control';
+    const NATIVE_STYLE_ID = 'qds-native-control-style';
+    function restoreNativeControls(keep = []) {
+        const retained = new Set(keep);
+        for (const el of document.querySelectorAll(`[${NATIVE_MARK}]`))
+            if (!retained.has(el)) el.removeAttribute(NATIVE_MARK);
+    }
+    function nativeControls(player, scope, anchor) {
+        // Exact module-class prefixes from Quark 4.6.11's captured index.js.
+        // Restrict lookup to the active player's own footer (including siblings).
+        const container = player.closest('#videoContainer') || scope || null;
+        const anchorFooter = anchor?.closest(NATIVE_FOOTER);
+        const footers = anchorFooter ? [anchorFooter] : [...(container || player).querySelectorAll(NATIVE_FOOTER)];
+        if (!footers.length && anchor?.parentElement?.matches(NATIVE_FOOTER)) footers.push(anchor.parentElement);
+        const footer = footers.find(el => (!scope || scope.contains(el)) && el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0);
+        if (!footer) return [];
+        return [...footer.querySelectorAll(NATIVE_CONTROL)].filter(el => el.parentElement === footer && el.querySelector('[class*="Toolbar--subtitles-box-text--"]'));
+    }
+    function replaceNativeControls(controls) {
+        restoreNativeControls(controls);
+        if (!controls.length) return;
+        if (!document.getElementById(NATIVE_STYLE_ID)) {
+            const style = document.createElement('style');
+            style.id = NATIVE_STYLE_ID;
+            style.textContent = `[${NATIVE_MARK}]{display:none!important}`;
+            (document.head || document.documentElement).append(style);
+        }
+        for (const el of controls) el.setAttribute(NATIVE_MARK, '');
+    }
+    function findAnchor(player, fs) {
+        const visible = e => e.getBoundingClientRect().width > 0 && e.getBoundingClientRect().height > 0;
+        const bar = player.querySelector('.vjs-control-bar');
+        const roots = [bar, player];
+        let parent = player.parentElement;
+        for (let i = 0; parent && i < 4; i++, parent = parent.parentElement)
+            roots.push(parent);
+        if (fs)
+            roots.push(fs);
+        for (const label of ['选集', '倍速'])
+            for (const root of roots) {
+                if (!root || (fs && !fs.contains(root)))
+                    continue;
+                const leaves = [...root.querySelectorAll('button,[role="button"],span,div,a')].filter(e => e.textContent.trim() === label && visible(e) && ![...e.children].some(c => c.textContent.trim() === label && visible(c)));
+                for (const leaf of leaves) {
+                    let control = leaf.closest('button,[role="button"],a');
+                    if (control && !root.contains(control))
+                        control = null;
+                    if (!control) {
+                        control = leaf;
+                        while (control.parentElement && control.parentElement !== root && control.parentElement.textContent.trim() === label)
+                            control = control.parentElement;
+                    }
+                    if (bar?.contains(control)) {
+                        while (control.parentElement !== bar && control.parentElement && bar.contains(control.parentElement) && control.parentElement.textContent.trim() === label)
+                            control = control.parentElement;
+                    }
+                    if (control.parentElement && visible(control.parentElement))
+                        return control;
+                }
+            }
+        if (bar && visible(bar))
+            return bar.querySelector('.vjs-playback-rate,.vjs-fullscreen-control') || null;
+        return null;
+    }
+    function place(s) {
+        const v = s.video, player = v.closest('.video-js') || v.parentElement, fs = document.fullscreenElement;
+        if (!player || fs === v) {
+            restoreNativeControls();
+            if (host) {
+                host.hidden = true;
+                setOpen(false);
+            }
+            return;
+        }
+        const scope = fs && fs.contains(v) ? fs : null;
+        const anchor = findAnchor(player, scope);
+        const bar = player.querySelector('.vjs-control-bar') || (scope && scope.querySelector('.vjs-control-bar'));
+        const native = nativeControls(player, scope, anchor);
+        let parent = null, before = null;
+        if (native.length) {
+            before = native[0];
+            parent = before.parentElement;
+        }
+        else if (anchor && (!scope || scope.contains(anchor))) {
+            parent = anchor.parentElement;
+            before = anchor;
+        }
+        else if (bar && (!scope || scope.contains(bar))) {
+            parent = bar;
+            const candidate = bar.querySelector('.vjs-playback-rate,.vjs-fullscreen-control');
+            if (candidate?.parentElement === bar)
+                before = candidate;
+        }
+        if (!parent) {
+            restoreNativeControls();
+            if (host) {
+                host.hidden = true;
+                if (open)
+                    setOpen(false);
+            }
+            return;
+        }
+        if (!host) {
+            host = makeHost();
+            render();
+        }
+        // A native player may clone or rebuild controls. Always move the one live
+        // host rather than generating a second trigger, and discard only our clones.
+        if (host.parentElement !== parent || (before && host.nextElementSibling !== before)) {
+            parent.insertBefore(host, before);
+        }
+        host.hidden = false;
+        // Preserve React's native DOM node; hiding is reversible on dispose or
+        // a failed mount. The unified external submenu uses the same file service.
+        replaceNativeControls(host.isConnected ? native : []);
         showProgress(s);
     }
-    function tick(){const v=chooseVideo();if(!v){if(session)init(null);return;}if(!session||session.video!==v||session.url!==src(v)||session.fid!==currentFid()){const old=session;const same=old&&old.fid&&old.fid===currentFid();const choice=same?old.selection:null;const offset=same?old.offset:0;const externalFile=same&&(old.local.get(choice)||old.cloud.get(choice));const oldTrack=same&&choice?.startsWith('embedded:')&&old.meta?.tracks.find(t=>`embedded:${t.id}`===choice);const staleSource=old&&!same&&old.video===v&&old.url===src(v);init(v);session.offset=offset;if(oldTrack)void restoreChoice(session,{kind:'embedded',track:trackIdentity(oldTrack)},true);else if(externalFile){const s=session;(choice.startsWith('local:')?s.local:s.cloud).set(choice,externalFile);void external(s,externalFile.name,externalFile.bytes,choice,null,false).catch(e=>status(s,e.message));}else if(!staleSource)void restoreChoice(session);}if(session){place(session);fitPanel();const layout=[v.clientWidth,v.clientHeight,v.videoWidth,v.videoHeight].join(':');if(session.layout!==layout){session.layout=layout;applyStyle(session,false);}void loadWindow(session);}}
-    document.addEventListener('fullscreenchange',tick);document.addEventListener('pointerdown',e=>{if(open&&host&&!e.composedPath().includes(host))setOpen(false);},true);window.addEventListener('hashchange',tick);window.addEventListener('resize',fitPanel);GM_registerMenuCommand('字幕菜单 / 检测内嵌字幕',()=>{tick();setOpen(true);});GM_registerMenuCommand('关闭脚本字幕',()=>{if(session)closeByUser(session);});setInterval(tick,500);tick();
+    function resumePlayback(s, snapshot) {
+        if (s.awaitingSource)
+            return;
+        if (!snapshot.same) {
+            startChoice(s);
+            return;
+        }
+        s.offset = snapshot.offset;
+        s.encoding = snapshot.encoding;
+        s.autoCandidates = snapshot.candidates;
+        s.directoryCandidates = snapshot.directoryCandidates;
+        s.fileInfo = snapshot.fileInfo;
+        // A quality change must not forget local imports or turn a user's explicit
+        // close into a new automatic search, even with persistence disabled.
+        s.local = snapshot.local;
+        s.cloud = snapshot.cloud;
+        s.localCount = snapshot.localCount;
+        if (snapshot.track) {
+            void restoreChoice(s, { kind: 'embedded', track: snapshot.track }, true);
+            return;
+        }
+        if (snapshot.file) {
+            void external(s, snapshot.file.name, snapshot.file.bytes, snapshot.choice, null, false).catch(e => status(s, e.message));
+            return;
+        }
+        if (snapshot.blockAuto) {
+            s.autoCancelled = true;
+            s.intent = 1;
+            return;
+        }
+        if (snapshot.restartAuto) {
+            startChoice(s);
+            return;
+        }
+        if (choices.enabled && choices.videos[s.fid])
+            void restoreChoice(s);
+    }
+    function snapshotPlayback(old, fid) {
+        const same = !!(old && old.fid && old.fid === fid);
+        if (!same)
+            return { same: false };
+        const choice = old.selection;
+        const track = choice?.startsWith('embedded:') && old.meta?.tracks.find(t => `embedded:${t.id}` === choice);
+        return { same, choice, track: track ? trackIdentity(track) : null,
+            file: old.local.get(choice) || old.cloud.get(choice), offset: old.offset, encoding: old.encoding,
+            local: old.local, cloud: old.cloud, localCount: old.localCount, candidates: old.autoCandidates || [],
+            directoryCandidates: old.directoryCandidates, fileInfo: old.fileInfo,
+            restartAuto: old.awaitingSource || old.autoDeferred || (old.autoStarted && !old.autoFinished && !old.autoCancelled && (old.intent === 0 || old.autoDownload && old.job === old.autoDownload)),
+            blockAuto: old.autoCancelled && !choice };
+    }
+    function reconcilePlayback(v) {
+        const fid = currentFid(), url = src(v), old = session;
+        if (old?.matchesPlayback(v, fid, url))
+            return;
+        const snapshot = snapshotPlayback(old, fid);
+        // SPA updates the route before updating currentSrc. Do not associate old
+        // media bytes with the new fid during this intermediate state.
+        const awaitingSource = !!(old && validFid(old.fid) && !snapshot.same && old.video === v && old.url && old.url === url);
+        init(v, { fid, url, awaitingSource });
+        resumePlayback(session, snapshot);
+    }
+    class BrowserController {
+        constructor() {
+            this.timer = 0;
+            this.observer = null;
+            this.disposers = [];
+        }
+        listen(target, type, fn, options) { target.addEventListener(type, fn, options); this.disposers.push(() => target.removeEventListener(type, fn, options)); }
+        tick() {
+            const v = chooseVideo();
+            if (!v) {
+                if (session)
+                    init(null);
+                return;
+            }
+            reconcilePlayback(v);
+            place(session);
+            fitPanel();
+            const layout = [v.clientWidth, v.clientHeight, v.videoWidth, v.videoHeight].join(':');
+            if (session.layout !== layout) {
+                session.layout = layout;
+                applyStyle(session, false);
+            }
+            void loadWindow(session);
+        }
+        start() {
+            removeDuplicateHosts();
+            this.observer = new MutationObserver(records => {
+                for (const r of records)
+                    for (const n of r.addedNodes)
+                        if (n.nodeType === 1)
+                            removeDuplicateHosts(n);
+            });
+            this.observer.observe(instanceRoot, { childList: true, subtree: true });
+            this.listen(document, 'fullscreenchange', tick);
+            this.listen(document, 'pointerdown', e => { if (open && host && !e.composedPath().includes(host))
+                setOpen(false); }, true);
+            this.listen(window, 'hashchange', tick);
+            this.listen(window, 'resize', fitPanel);
+            this.listen(window, 'pagehide', event => { if (!event.persisted)
+                this.dispose(); });
+            GM_registerMenuCommand('字幕菜单 / 检测内嵌字幕', () => { tick(); setOpen(true); });
+            GM_registerMenuCommand('关闭脚本字幕', () => { if (session)
+                closeByUser(session); });
+            this.timer = setInterval(tick, 500);
+            tick();
+        }
+        dispose() {
+            clearInterval(this.timer);
+            this.observer?.disconnect();
+            for (const release of this.disposers.splice(0))
+                release();
+            init(null);
+            clearTimeout(closeTimer);
+            clearTimeout(panelHideTimer);
+            clearTimeout(subHideTimer);
+            host?.remove();
+            host = null;
+            restoreNativeControls();
+            document.getElementById(NATIVE_STYLE_ID)?.remove();
+            instanceRoot.removeAttribute(instanceAttr);
+        }
+    }
+    function tick() { controller?.tick(); }
+    controller = new BrowserController();
+    try {
+        controller.start();
+    }
+    catch (error) {
+        controller.dispose();
+        throw error;
+    }
 })();
