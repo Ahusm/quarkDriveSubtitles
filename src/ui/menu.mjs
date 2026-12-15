@@ -12,7 +12,9 @@ import { assCacheClear, assCacheStats, assEligible, reconcileAss, showAssDiagnos
 import { DISK_LIMIT, diskClear, diskStats } from '../storage/subtitle-cache.mjs';
 import { MiB } from '../core/transport.mjs';
 import { setDual } from '../browser/session.mjs';
-import { embedded, exportEmbedded, exportEntryLabel, cacheEntryLabel, exportStatus, metadata, prefetchEmbedded, retryWindow } from '../browser/embedded.mjs';
+import { embedded, metadata, retryWindow } from '../browser/embedded.mjs';
+import { exportEmbedded, prefetchEmbedded } from '../browser/track-jobs.mjs';
+import { exportEntryLabel, cacheEntryLabel, exportStatus } from './track-jobs.mjs';
 import { validFid } from '../core/identity.mjs';
 import { showProgress } from './progress.mjs';
 

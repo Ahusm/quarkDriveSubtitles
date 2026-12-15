@@ -1,7 +1,8 @@
 import { coverageKeys, coverageLabel, trackCoverage } from './core/cache-coverage.mjs';
 import { mergeWindow, registerTimeline, timelineWindow, windowEntries } from './core/timeline.mjs';
 import { convertAssDocument, convertChinese, cueText, normalizeAssScale, scaleAssDocument } from './core/conversion.mjs';
-import { collectSrt, collectTrackSamples, exportFilename, exportRanges, srtBlock, srtTime } from './services/export.mjs';
+import { collectSrt, exportFilename, srtBlock, srtTime } from './services/export.mjs';
+import { collectTrackSamples, exportRanges } from './services/track-samples.mjs';
 import { captionCss, captionShadow, measureFont, normalizeStyle, readStyle } from './core/style.mjs';
 import { autoMatches, automaticAllowed, cloudFile, directorySubtitles, listFolder, listSubtitleFolder, matching } from './services/quark.mjs';
 import { matchPreference, readChoices, saveChoice, trackIdentity, validChoice } from './storage/choices.mjs';

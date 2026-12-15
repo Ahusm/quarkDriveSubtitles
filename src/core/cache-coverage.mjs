@@ -3,7 +3,7 @@ import { sampleKey } from './timeline.mjs';
     // Count unique raw samples, not cues/windows or bytes. An empty decoded
     // sample is a valid cache hit and edit-list duplicates count only once.
     function coverageKeys(index) {
-        return new Set(index.filter(x=>Number.isFinite(x.start)&&Number.isFinite(x.end)&&x.end>Math.max(0,x.start)).map(sampleKey));
+        const keys=new Set();for(const x of index)if(Number.isFinite(x.start)&&Number.isFinite(x.end)&&x.end>Math.max(0,x.start))keys.add(sampleKey(x));return keys;
     }
     function trackCoverage(keys, memory, disk) {
         let local=0,persisted=0,available=0;

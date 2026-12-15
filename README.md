@@ -1,10 +1,14 @@
 # 夸克网盘网页字幕增强
 
-为夸克网盘网页播放器提供内嵌 tx3g 字幕、外挂 SRT/VTT/ASS/SSA 字幕、同目录匹配、双字幕、字幕记忆、繁简转换、ASS 原始特效、字号缩放和 SRT 导出。
+为夸克网盘网页播放器提供内嵌 tx3g 字幕、外挂 SRT/VTT/ASS/SSA 字幕、同目录匹配、双字幕、字幕记忆、繁简转换、ASS 原始特效、字号缩放、SRT 导出、轨道缓存状态和主动预缓存。
 
 ## 安装
 
 安装 Tampermonkey 等兼容的用户脚本管理器，导入仓库根目录的 [`quark-drive-subtitles.user.js`](quark-drive-subtitles.user.js)。**只需这个单文件**，无需安装 Node.js 或下载源码。OpenCC 与可选 ASS 引擎资源仍按脚本中的固定版本加载；ASS 特效默认关闭。
+
+## 界面与缓存
+
+一级菜单保留字幕轨道、繁简转换、字幕工具和字幕设置；字幕工具下提供导出与主动预缓存，字幕设置下的存储与自动化管理记忆、自动匹配及缓存。轨道状态区分持久化、内存和混合覆盖。预缓存不改变主副字幕选择，不生成字幕文件；缓存状态基于当前可验证的媒体版本与原始样本，清理、过期或淘汰后可能重新下载。单个全轨道任务的原始样本内存估算上限为 64 MiB，SRT 输出上限仍为 32 MiB。
 
 ## 开发结构
 
@@ -15,7 +19,7 @@ src/
   main.mjs               原生 ES Module 开发入口
   core/                  通用传输、时间索引、转换、样式、身份与调度
   parsers/               MP4/tx3g 和外挂字幕解析
-  services/              夸克文件 API、Range 提取、SRT 导出
+  services/              夸克文件 API、Range 提取、全轨道样本获取与 SRT 序列化
   storage/               IndexedDB 基础设施、字幕缓存、记忆
   renderers/             原生 TextTrack、ASS 渲染器及引擎资源
   browser/               播放器识别、会话、主副字幕控制、生命周期
@@ -52,7 +56,7 @@ python -m playwright install chromium
 npm run test:browser
 ```
 
-可设置环境变量 `QDS_CHROMIUM` 指定 Chromium 可执行文件、`QDS_BROWSER_WORKERS` 控制并发。测试使用合成 MP4、SRT、ASS 和模拟 Quark API、OpenCC、libass WASM 接口，不需要账号、Cookie 或真实视频地址；实际媒体播放、DOM、TextTrack、Canvas 与全屏容器由 Chromium 验证。真实 Quark 网页、WASM 渲染、跨刷新 IndexedDB 持久化仍需实机验收。
+可设置环境变量 `QDS_CHROMIUM` 指定 Chromium 可执行文件、`QDS_BROWSER_WORKERS` 控制并发。测试使用合成 MP4、SRT、ASS 和模拟 Quark API、OpenCC、libass WASM 接口，不需要账号、Cookie 或真实视频地址；实际媒体播放、DOM、TextTrack、Canvas 与全屏容器由 Chromium 验证。真实 Quark 网页、WASM 渲染、跨刷新 IndexedDB 持久化不在当前自动化环境覆盖范围内，不能据此声称已实机验证。
 
 ### 修改约定
 
@@ -60,6 +64,8 @@ npm run test:browser
 2. 新模块加入 `src/modules.json`，使用文件顶部的无别名 named import 与末尾的 `export { ... };`。当前零依赖静态链接器仅支持这种形式，模块顶层绑定名称在整个 bundle 中必须唯一；需要别名、npm 包或动态拆包时应迁移至标准 bundler。
 3. 避免在模块顶层访问尚未初始化的跨模块状态；浏览器模块初始化发生在重复实例检查之后。共享状态仅由明确的状态对象承载，独立字幕任务和渲染实例保持各自的生命周期。
 4. 修改版本时同步更新 `src/userscript.meta.js`、`package.json`，运行构建和测试。
-5. 提交源码、测试及生成后的 `quark-drive-subtitles.user.js`。验收后再创建版本标签和发布单文件。
+5. 每项功能完成后先测试、再独立提交源码、测试及生成后的 `quark-drive-subtitles.user.js`；沿用仓库作者配置，不擅自推送远程。
+6. 每完成三个功能，执行一次专项审查，检查模块耦合、扩展性、运行性能、内存和持久化存储占用；确认问题后修复、复测并独立提交。
+7. 对已验证的功能可直接提交，不将人工验收作为每项功能的必需步骤。明确区分真实环境和模拟测试结果。仅发布单文件安装产物。
 
 许可证：GPL-3.0，详见 [LICENSE](LICENSE)。

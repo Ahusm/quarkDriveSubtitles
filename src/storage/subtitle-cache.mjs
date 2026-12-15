@@ -19,16 +19,15 @@ import { createIdbConnection, idbReq, runIdbTransaction } from './idb.mjs';
                 return null;
             if (Date.now() - meta.at > DISK_TTL) {
                 data.delete(key);
-                cat.delete(key);
+                cat.delete(key);diskRevision++;
                 return null;
             }
             const value = await idbReq(data.get(key));
             if (value === undefined) {
-                cat.delete(key);
+                cat.delete(key);diskRevision++;
                 return null;
             }
-            meta.at = Date.now();
-            cat.put(meta);
+            if(Date.now()-meta.at>=60000){meta.at = Date.now();cat.put(meta);}
             return value;
         });
     }
@@ -43,10 +42,12 @@ import { createIdbConnection, idbReq, runIdbTransaction } from './idb.mjs';
                 return false;
             // Playback and export may write the same raw window concurrently.
             // Preserve both sets in the same transaction; do not merge expired entries.
+            let unchanged=false;
             if (Array.isArray(value) && /:track:\d+:window:\d+$/.test(key) && entries.some(e=>e.key===key && Date.now()-e.at<=DISK_TTL)) {
                 const prior=await idbReq(data.get(key));
                 if (Array.isArray(prior)) {
                     const merged=new Map(prior.filter(e=>Array.isArray(e)&&e.length===2&&typeof e[0]==='string'&&typeof e[1]==='string'));
+                    unchanged=merged.size===prior.length&&value.every(([k,v])=>merged.has(k)&&merged.get(k)===v);
                     for(const [k,v] of value)merged.set(k,v);
                     value=[...merged];bytes=new TextEncoder().encode(JSON.stringify(value)).length+256;
                 }
@@ -66,7 +67,7 @@ import { createIdbConnection, idbReq, runIdbTransaction } from './idb.mjs';
                     keep.push(e);
                 }
             }
-            keep.sort((a, b) => a.at - b.at);
+            if(used>DISK_LIMIT)keep.sort((a, b) => a.at - b.at);
             for (const e of keep) {
                 if (used <= DISK_LIMIT)
                     break;
@@ -74,7 +75,7 @@ import { createIdbConnection, idbReq, runIdbTransaction } from './idb.mjs';
                 cat.delete(e.key);
                 used -= e.bytes;
             }
-            data.put(value, key);
+            if(!unchanged)data.put(value, key);
             cat.put({ key, bytes, at: Date.now() });
             return true;
         });

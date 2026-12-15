@@ -8,7 +8,7 @@ import { viewState } from './style.mjs';
     const coverageViews=new WeakMap();
     function coverageView(root) {
         let state=coverageViews.get(root);
-        if(!state){state={keys:new Map(),indexes:new Map(),disk:null,revision:-1,epoch:-1,asset:null,diskAt:0,at:0,pending:false};coverageViews.set(root,state);}
+        if(!state){state={keys:new Map(),indexes:new Map(),counts:new Map(),disk:null,revision:-1,epoch:-1,asset:null,diskAt:0,at:0,pending:false};coverageViews.set(root,state);}
         return state;
     }
     function trackCacheRow(row,id) {
@@ -23,7 +23,10 @@ import { viewState } from './style.mjs';
         for(const badge of sh.querySelectorAll('[data-cache-track]')) {
             const id=Number(badge.dataset.cacheTrack), keys=state.keys.get(id);
             if(!keys){badge.textContent='缓存未知';badge.title='无法读取该轨道索引';continue;}
-            const c=trackCoverage(keys,root.raw.get(id),state.disk?.get(id));
+            const memory=root.raw.get(id),disk=state.disk?.get(id);
+            let snapshot=state.counts.get(id);
+            if(!snapshot||snapshot.memory!==memory||snapshot.size!==memory?.size||snapshot.disk!==disk){snapshot={memory,size:memory?.size,disk,c:trackCoverage(keys,memory,disk)};state.counts.set(id,snapshot);}
+            const c=snapshot.c;
             const known=state.disk!==null;
             badge.textContent=coverageLabel(c,known);
             badge.dataset.complete=String(c.total>0&&c.available===c.total);
@@ -36,7 +39,7 @@ import { viewState } from './style.mjs';
     function updateTrackCache(root,force=false) {
         if(!runtimeState.open||!active(root)||!root.meta||!['embedded','export','cache'].includes(viewState.menuPage))return;
         const state=coverageView(root),now=Date.now();
-        if(state.epoch!==diskEpoch||state.asset!==root.diskAsset){state.disk=null;state.diskAt=0;state.epoch=diskEpoch;state.asset=root.diskAsset;}
+        if(state.epoch!==diskEpoch||state.asset!==root.diskAsset){state.counts.clear();state.disk=null;state.diskAt=0;state.epoch=diskEpoch;state.asset=root.diskAsset;}
         if(force||now-state.at>=1000){
             for(const t of root.meta.tracks)if(t.codec==='tx3g'&&!state.keys.has(t.id)){
                 try {const idx=root.indexes.get(t.id)||indexTrack(root.meta,t);root.indexes.set(t.id,idx);state.indexes.set(t.id,idx);state.keys.set(t.id,coverageKeys(idx));}catch{}
@@ -47,7 +50,8 @@ import { viewState } from './style.mjs';
         state.pending=true;state.diskAt=now;
         const revision=diskRevision,epoch=diskEpoch,asset=root.diskAsset;
         void diskCoverage(asset,state.indexes,()=>active(root)&&runtimeState.open&&['embedded','export','cache'].includes(viewState.menuPage)).then(result=>{
-            if(!active(root)||epoch!==diskEpoch||asset!==root.diskAsset||revision!==diskRevision){state.diskAt=0;return;}
+            if(!active(root)||epoch!==diskEpoch||asset!==root.diskAsset){state.diskAt=0;return;}
+            if(revision!==diskRevision)return;
             state.disk=result;state.revision=revision;
             if(runtimeState.open&&['embedded','export','cache'].includes(viewState.menuPage))paintTrackCoverage(root,state);
         }).catch(()=>{state.disk=null;}).finally(()=>{state.pending=false;});
