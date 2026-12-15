@@ -1,3 +1,4 @@
+import { updateTrackCache } from '../ui/track-cache.mjs';
 import { removeDuplicateHosts, runtimeState } from './runtime.mjs';
 import { fitPanel, setOpen, validHostSafe } from '../ui/geometry.mjs';
 import { makeHost, render } from '../ui/menu.mjs';
@@ -232,6 +233,7 @@ import { instanceAttr, instanceRoot } from './bootstrap.mjs';
                 applyStyle(runtimeState.session, false);
             }
             reconcileAss(runtimeState.session);
+            updateTrackCache(runtimeState.session);
             void loadWindow(runtimeState.session);
             if(runtimeState.session.dualEnabled) { void loadWindow(runtimeState.session.secondary); layoutLinked(runtimeState.session); }
         }

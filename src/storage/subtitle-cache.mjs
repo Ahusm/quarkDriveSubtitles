@@ -1,10 +1,11 @@
 import { MiB } from '../core/transport.mjs';
+import { mergeWindow } from '../core/timeline.mjs';
 import { createIdbConnection, idbReq, runIdbTransaction } from './idb.mjs';
 
     // ---- 02. Persistent cache ----
     // Versioned disk cache: no playback URL, credentials or translated cues stored.
     const DISK_NAME = 'qds-embedded-cache-v1', DISK_LIMIT = 128 * MiB, DISK_TTL = 30 * 86400000;
-    let diskEpoch = 0;
+    let diskEpoch = 0, diskRevision = 0;
     const openSubtitleDb = createIdbConnection(DISK_NAME, db => {
         db.createObjectStore('data'); db.createObjectStore('catalog', {keyPath:'key'});
     });
@@ -34,7 +35,7 @@ import { createIdbConnection, idbReq, runIdbTransaction } from './idb.mjs';
     async function diskPut(key, value, bytes, epoch = diskEpoch) {
         if (epoch !== diskEpoch || !Number.isSafeInteger(bytes) || bytes <= 0 || bytes > DISK_LIMIT)
             return false;
-        return diskRun('readwrite', async (data, cat) => {
+        const result = await diskRun('readwrite', async (data, cat) => {
             if (epoch !== diskEpoch)
                 return false;
             const entries = await idbReq(cat.getAll());
@@ -77,8 +78,10 @@ import { createIdbConnection, idbReq, runIdbTransaction } from './idb.mjs';
             cat.put({ key, bytes, at: Date.now() });
             return true;
         });
+        if(result)diskRevision++;
+        return result;
     }
-    async function diskDrop(key) { return diskRun('readwrite', async (data, cat) => { data.delete(key); cat.delete(key); return true; }); }
+    async function diskDrop(key) { const result=await diskRun('readwrite', async (data, cat) => { data.delete(key); cat.delete(key); return true; }); if(result)diskRevision++; return result; }
     async function diskStats() { return diskRun('readwrite', async (data, cat) => { let bytes = 0, count = 0; const assets = new Set(); for (const e of await idbReq(cat.getAll())) {
         if (Date.now() - e.at > DISK_TTL) {
             data.delete(e.key);
@@ -89,7 +92,31 @@ import { createIdbConnection, idbReq, runIdbTransaction } from './idb.mjs';
         count++;
         assets.add(e.key.split(':')[0]);
     } return { bytes, count, assets: assets.size }; }); }
-    async function diskClear() { diskEpoch++; return diskRun('readwrite', async (data, cat) => { data.clear(); cat.clear(); return true; }); }
+    async function diskClear() { diskEpoch++; diskRevision++; return diskRun('readwrite', async (data, cat) => { data.clear(); cat.clear(); return true; }); }
+    // Read only this validated media version, without touching LRU timestamps.
+    // Validate the actual stored samples against their timeline window; old
+    // caches need no migration and missing/corrupt records never count as hits.
+    async function diskCoverage(asset, indexes, valid=()=>true) {
+        if(!asset)return new Map();
+        const epoch=diskEpoch, prefix=asset+':track:';
+        return diskRun('readonly',async(data,cat)=>{
+            const range=IDBKeyRange.bound(prefix,prefix+'\uffff');
+            const records=await idbReq(cat.getAll(range)), result=new Map(), now=Date.now();
+            for(const record of records) {
+                if(epoch!==diskEpoch||!valid())return null;
+                if(!record.key.startsWith(prefix)||now-record.at>DISK_TTL||!Number.isFinite(record.at))continue;
+                const match=/^(\d+):window:(\d+)$/.exec(record.key.slice(prefix.length));
+                if(!match)continue;
+                const id=Number(match[1]), n=Number(match[2]), index=indexes.get(id);
+                if(!index||!Number.isSafeInteger(n))continue;
+                const saved=await idbReq(data.get(record.key)), accepted=new Map();
+                mergeWindow(index,n,accepted,saved);
+                if(!result.has(id))result.set(id,new Set());
+                const keys=result.get(id);for(const k of accepted.keys())keys.add(k);
+            }
+            return epoch===diskEpoch&&valid()?result:null;
+        });
+    }
     async function assetKey(fid, url, version) {
         if (!/^[a-f0-9]{32}$/i.test(fid) || !version || !/^"[^"\r\n]+"$/.test(version.etag) || !Number.isSafeInteger(version.total) || version.total <= 0)
             return null;
@@ -105,4 +132,4 @@ import { createIdbConnection, idbReq, runIdbTransaction } from './idb.mjs';
     }
     function windowKey(asset, id, n) { return `${asset}:track:${id}:window:${n}`; }
 
-export { diskEpoch, diskPut, diskOpen, diskGet, diskDrop, diskStats, diskClear, assetKey, windowKey, DISK_LIMIT };
+export { diskRevision, diskCoverage, diskEpoch, diskPut, diskOpen, diskGet, diskDrop, diskStats, diskClear, assetKey, windowKey, DISK_LIMIT };

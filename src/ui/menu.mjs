@@ -1,3 +1,4 @@
+import { trackCacheRow, updateTrackCache } from './track-cache.mjs';
 import { HOST_ID, runtimeState } from '../browser/runtime.mjs';
 import { closeDialog, fitPanel, hideSub, isSettingsPage, navigateSettings, openCloud, scheduleHoverClose, setOpen } from './geometry.mjs';
 import { applyStyle, button, node, viewState } from './style.mjs';
@@ -68,6 +69,10 @@ import { showProgress } from './progress.mjs';
     .export-list{max-height:min(390px,48vh);overflow:auto;overscroll-behavior:contain;scrollbar-width:none}
     .export-list::-webkit-scrollbar{display:none}
     .export-list .item{min-height:39px}
+    .track-cache-row{display:flex;align-items:center;justify-content:space-between;gap:8px}
+    .track-cache-title{min-width:0;overflow-wrap:anywhere}
+    .track-cache-state{flex:none;color:#aaa;font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap}
+    .track-cache-state[data-complete=true]{color:#c7d6ff}
     .setting-head [data-export-cancel]:disabled{opacity:.35;cursor:default}
     .settings.cache-row{gap:8px}
     .cache-row>span{flex:none;white-space:nowrap}
@@ -358,7 +363,7 @@ import { showProgress } from './progress.mjs';
             for(const t of root.meta.tracks) {
                 const role=root.selection===`embedded:${t.id}`?'（主字幕）':root.dualEnabled&&root.secondary.selection===`embedded:${t.id}`?'（副字幕）':'';
                 const b=button(title(t)+role+(t.codec!=='tx3g'?'（暂不支持）':''),()=>void exportEmbedded(root,t.id));
-                b.dataset.exportTrackId=t.id;b.dataset.supported=String(t.codec==='tx3g');b.title=title(t);list.append(b);
+                b.dataset.exportTrackId=t.id;b.dataset.supported=String(t.codec==='tx3g');b.title=title(t);if(t.codec==='tx3g')trackCacheRow(b,t.id);list.append(b);
             }
             if(!root.meta.tracks.length)list.append(node('div','head','无内嵌字幕'));
         } else list.append(button(root.metaPromise?'正在检测内嵌字幕…':'检测 / 重试内嵌字幕',()=>void metadata(root).catch(()=>{})));
@@ -372,6 +377,7 @@ import { showProgress } from './progress.mjs';
                 const b = button(title(t) + (t.codec !== 'tx3g' ? `（${t.codec} 暂不支持）` : ''), () => void embedded(s, t.id), s.selection === `embedded:${t.id}`);
                 b.title = title(t);
                 b.dataset.trackId = t.id;
+                if(t.codec==='tx3g')trackCacheRow(b,t.id);
                 b.disabled = otherSlot(s)?.selection === `embedded:${t.id}`;
                 sub.append(b);
             }
@@ -458,6 +464,7 @@ import { showProgress } from './progress.mjs';
         renderCloud(root);
         showProgress(s);
         updateAssStatus();
+        updateTrackCache(root,true);
         fitPanel();
         if (view) {
             if (entering)

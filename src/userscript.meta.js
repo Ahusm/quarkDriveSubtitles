@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         夸克网盘网页字幕增强
 // @namespace    local.quark.drive.subtitles
-// @version      0.4.0
-// @description  原播放器内嵌 tx3g 字幕、外挂字幕、网盘字幕选择、同目录匹配、双字幕、高级样式、SRT 导出及 ASS 原始特效
+// @version      0.4.1
+// @description  原播放器内嵌 tx3g 字幕、外挂字幕、网盘字幕选择、同目录匹配、双字幕、高级样式、SRT 导出、ASS 原始特效及轨道缓存状态
 // @match        https://pan.quark.cn/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_registerMenuCommand

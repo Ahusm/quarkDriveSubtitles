@@ -5,6 +5,7 @@
   "storage/idb.mjs",
   "storage/subtitle-cache.mjs",
   "core/timeline.mjs",
+  "core/cache-coverage.mjs",
   "parsers/mp4.mjs",
   "services/extraction.mjs",
   "services/export.mjs",
@@ -26,6 +27,7 @@
   "browser/session.mjs",
   "ui/style.mjs",
   "ui/geometry.mjs",
+  "ui/track-cache.mjs",
   "ui/menu.mjs",
   "browser/controller.mjs",
   "browser/start.mjs"

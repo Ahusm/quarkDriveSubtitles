@@ -1,0 +1,12 @@
+const assert=require('node:assert/strict');
+const {coverageKeys,trackCoverage,coverageLabel}=require('./target.cjs');
+const keys=coverageKeys([{offset:1,size:2,start:0,end:2},{offset:1,size:2,start:3,end:4},{offset:3,size:2,start:2,end:5},{offset:5,size:1,start:-2,end:-1}]);
+assert.deepEqual([...keys],['1:2','3:2']);
+const ram=new Map([['1:2','']]),disk=new Set(['3:2']);
+assert.deepEqual(trackCoverage(keys,ram,disk),{total:2,local:1,persisted:1,available:2,percent:100});
+assert.equal(coverageLabel(trackCoverage(keys,ram,disk),true),'已缓存（混合）');
+assert.equal(coverageLabel(trackCoverage(keys,ram,null),false),'至少 50%');
+assert.equal(coverageLabel(trackCoverage(keys,new Map(),null),false),'缓存未知');
+assert.equal(coverageLabel(trackCoverage(keys,null,keys),true),'已缓存');
+assert.equal(coverageLabel(trackCoverage(new Set(),null,null),true),'无样本');
+console.log('PASS coverage dedup, empty samples, union, unknown and completed states');
