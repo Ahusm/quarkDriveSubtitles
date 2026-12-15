@@ -41,14 +41,14 @@ with sync_playwright() as pw:
   h.get_by_label(label,exact=True).evaluate('(e,v)=>{e.value=v;e.dispatchEvent(new Event("input",{bubbles:true}));}',str(value))
  def stored(key):return p.evaluate('k=>JSON.parse(localStorage.getItem(k))',key)
  check(h.count()==1 and p.locator('.Toolbar--subtitles-box--test').is_hidden(),'one unified entry')
- main();h.get_by_role('switch',name='双字幕',exact=True).click();p.locator('.parent[data-kind=embedded]').hover();p.locator('[data-track-id]').nth(1).click();waittracks(2)
+ main();h.get_by_role('switch',name='双字幕',exact=True).click();p.locator('.parent[data-kind=embedded]').hover();p.locator('[data-track-id]').first.click();waittracks(2)
  p.wait_for_timeout(300);p.evaluate("document.querySelector('video').currentTime=2");p.wait_for_timeout(200)
  main();p.locator('.parent[data-kind=conversion]').hover();button('转换为简体').click();p.wait_for_timeout(200)
  check(any('繁体中文测试' in t['active'] for t in showtracks()),'simplified playback before export')
  main();snapshot=showtracks();saved=stored('qds-subtitle-choice-v1');styleBefore=stored('qds-subtitle-style');button('字幕工具 ›').click();button('导出字幕 ›').click();p.wait_for_timeout(200)
  check(p.locator('[data-export-track-id]').count()==2,'two available export tracks')
  check('主字幕' in p.locator('[data-export-track-id]').first.inner_text() and '副字幕' in p.locator('[data-export-track-id]').nth(1).inner_text(),'primary and secondary identified')
- p.mouse.move(5,5);p.wait_for_timeout(650);check(h.locator('.panel').is_visible(),'export editor pinned after mouse leaves')
+ p.mouse.move(5,5);h.locator('.panel').wait_for(state='hidden',timeout=2000);check(True,'export editor closes after mouse leaves');p.locator('.trigger').click();button('字幕工具 ›').click();button('导出字幕 ›').click()
  for i,text in [(0,'Primary later'),(1,'繁體中文測試')]:
   with p.expect_download(timeout=8000) as download:
    p.locator('[data-export-track-id]').nth(i).click()

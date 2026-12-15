@@ -174,17 +174,26 @@ import { convertAssDocument, scaleAssDocument } from '../core/conversion.mjs';
         if(!runtimeState.host||!runtimeState.session)return;
         const slot=selectedSlot(runtimeState.session),slots=runtimeState.session.dualEnabled?[runtimeState.session,runtimeState.session.secondary]:[runtimeState.session];
         const ready=slots.filter(x=>x.assRender?.ready),hasNative=slots.some(x=>x.track&&!x.assRender?.ready);
-        const nativeDisabled=ready.length>0&&!hasNative;
+        const nativeDisabled=ready.length>0&&!hasNative,hasAss=slots.some(x=>x.assText&&x.track);
         const linked=runtimeState.session.dualEnabled&&viewState.prefs.secondarySync&&runtimeState.session.track&&runtimeState.session.secondary.track;
         
+        const available={
+            ass:hasAss||localAssFontCount()>0,
+            'ass-toggle':hasAss,
+            encoding:slot.local.has(slot.selection)||slot.cloud.has(slot.selection),
+            native:!nativeDisabled,
+            layout:!slot.assRender?.ready||!!linked||!!slot.owner,
+            position:!slot.assRender?.ready||!!linked,
+            'scale-primary':slots.some(x=>!x.owner&&assEligible(x)&&x.assRender?.ready),
+            'scale-secondary':slots.some(x=>!!x.owner&&assEligible(x)&&x.assRender?.ready)
+        };
         for(const row of runtimeState.host.shadowRoot.querySelectorAll('[data-ass-control]')){
-            const kind=row.dataset.assControl;
-            const disabled=kind==='native'?nativeDisabled:kind==='layout'?!!slot.assRender?.ready&&!linked&&!slot.owner:kind==='position'?!!slot.assRender?.ready&&!linked:kind.startsWith('scale-')?!slots.some(x=>!!x.owner===(kind==='scale-secondary')&&assEligible(x)):false;
-            row.dataset.unavailable=String(disabled);
-            row.title=kind==='native'?(nativeDisabled?'ASS 原始特效使用文件自身的样式':ready.length?'仅影响普通文本字幕':''):kind==='position'&&disabled?'ASS 原始特效使用文件自身的位置':kind.startsWith('scale-')?'独立调整此轨道的 ASS 字号，拖动时预览':'';
-            if(row.matches('button,input,select'))row.disabled=disabled;
-            for(const el of row.querySelectorAll('input,select,button'))el.disabled=disabled;
-            row.hidden=disabled;
+            const kind=row.dataset.assControl,hidden=available[kind]===false;
+            // Hidden rows are already inaccessible. Never clear an independent
+            // busy/disabled flag owned by an asynchronous operation.
+            if(row.hidden!==hidden)row.hidden=hidden;
+            const tip=kind==='native'&&ready.length?'仅影响普通文本字幕':kind.startsWith('scale-')?'独立调整此轨道的 ASS 字号，拖动时预览':'';
+            if(row.title!==tip)row.title=tip;
         }
     }
     function updateAssStatus(){

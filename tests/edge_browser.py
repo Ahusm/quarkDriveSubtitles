@@ -40,6 +40,6 @@ with sync_playwright() as pw:
  selected=h.locator('[data-cache-delete-track][data-cache-asset="'+'a'*64+'"]');selected.first.wait_for()
  check(h.locator('[data-cache-track]').count()>=1,'management page shows current track coverage')
  selected.first.click();selected.first.wait_for(state='detached')
- check(p.evaluate('audit.catalog.has("b".repeat(64)+":track:42:window:0")'),'scoped UI deletion preserves other video')
+ check(p.evaluate('audit.catalog.has("b".repeat(64)+":track:42:window:0")'),'scoped UI deletion preserves other video');p.wait_for_function('()=>document.querySelector("#quark-subtitles-menu").shadowRoot.querySelector(".cache-size").textContent!=="读取中…"');check(h.locator('.cache-size').first.is_visible(),'cache total remains visible after scoped deletion')
  check(p.evaluate('document.querySelector("video").textTracks[0].cues.length>0'),'scoped UI deletion preserves loaded subtitles')
  check(not errs,'no browser exceptions');b.close()

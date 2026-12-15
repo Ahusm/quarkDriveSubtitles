@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         夸克网盘网页字幕增强
 // @namespace    local.quark.drive.subtitles
-// @version      0.5.0-beta.1
+// @version      0.5.0-beta.2
 // @description  原播放器内嵌 tx3g 字幕、外挂字幕、网盘字幕选择、同目录匹配、双字幕、高级样式、SRT 导出、ASS 原始特效及轨道缓存状态
 // @match        https://pan.quark.cn/*
 // @grant        GM_xmlhttpRequest
@@ -1651,7 +1651,7 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
     const HOST_ID = 'quark-subtitles-menu';
     const HOST_SELECTOR = `[id="${HOST_ID}"]`;
     // Shared controller and menu lifecycle state. Only browser modules use this object.
-    const runtimeState = { session: null, host: null, open: false, closeTimer: 0, panelHideTimer: 0, subHideTimer: 0, hoverGraceUntil: 0, controller: null };
+    const runtimeState = { session: null, host: null, open: false, closeTimer: 0, panelHideTimer: 0, subHideTimer: 0, hoverGraceUntil: 0, dragPointer: null, controller: null };
     const videoTracks = new WeakMap();
     function removeDuplicateHosts(root = document) {
         if (root.nodeType === 1 && root.matches(HOST_SELECTOR) && root !== runtimeState.host) {
@@ -2019,17 +2019,26 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
         if(!runtimeState.host||!runtimeState.session)return;
         const slot=selectedSlot(runtimeState.session),slots=runtimeState.session.dualEnabled?[runtimeState.session,runtimeState.session.secondary]:[runtimeState.session];
         const ready=slots.filter(x=>x.assRender?.ready),hasNative=slots.some(x=>x.track&&!x.assRender?.ready);
-        const nativeDisabled=ready.length>0&&!hasNative;
+        const nativeDisabled=ready.length>0&&!hasNative,hasAss=slots.some(x=>x.assText&&x.track);
         const linked=runtimeState.session.dualEnabled&&viewState.prefs.secondarySync&&runtimeState.session.track&&runtimeState.session.secondary.track;
         
+        const available={
+            ass:hasAss||localAssFontCount()>0,
+            'ass-toggle':hasAss,
+            encoding:slot.local.has(slot.selection)||slot.cloud.has(slot.selection),
+            native:!nativeDisabled,
+            layout:!slot.assRender?.ready||!!linked||!!slot.owner,
+            position:!slot.assRender?.ready||!!linked,
+            'scale-primary':slots.some(x=>!x.owner&&assEligible(x)&&x.assRender?.ready),
+            'scale-secondary':slots.some(x=>!!x.owner&&assEligible(x)&&x.assRender?.ready)
+        };
         for(const row of runtimeState.host.shadowRoot.querySelectorAll('[data-ass-control]')){
-            const kind=row.dataset.assControl;
-            const disabled=kind==='native'?nativeDisabled:kind==='layout'?!!slot.assRender?.ready&&!linked&&!slot.owner:kind==='position'?!!slot.assRender?.ready&&!linked:kind.startsWith('scale-')?!slots.some(x=>!!x.owner===(kind==='scale-secondary')&&assEligible(x)):false;
-            row.dataset.unavailable=String(disabled);
-            row.title=kind==='native'?(nativeDisabled?'ASS 原始特效使用文件自身的样式':ready.length?'仅影响普通文本字幕':''):kind==='position'&&disabled?'ASS 原始特效使用文件自身的位置':kind.startsWith('scale-')?'独立调整此轨道的 ASS 字号，拖动时预览':'';
-            if(row.matches('button,input,select'))row.disabled=disabled;
-            for(const el of row.querySelectorAll('input,select,button'))el.disabled=disabled;
-            row.hidden=disabled;
+            const kind=row.dataset.assControl,hidden=available[kind]===false;
+            // Hidden rows are already inaccessible. Never clear an independent
+            // busy/disabled flag owned by an asynchronous operation.
+            if(row.hidden!==hidden)row.hidden=hidden;
+            const tip=kind==='native'&&ready.length?'仅影响普通文本字幕':kind.startsWith('scale-')?'独立调整此轨道的 ASS 字号，拖动时预览':'';
+            if(row.title!==tip)row.title=tip;
         }
     }
     function updateAssStatus(){
@@ -2540,7 +2549,7 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
     // Module: browser/external.mjs
     // ---- 13. External subtitles and cloud browsing ----
     function pinnedExternal(s){const root=rootSession(s);return new Set([root.selection,root.secondary.selection]);}
-    function importedExternalStats(s){return externalCacheStats(s.local,s.cloud);}
+    function importedExternalStats(s){const pinned=pinnedExternal(s);let count=0,bytes=0;for(const map of [s.local,s.cloud])for(const [id,f] of map)if(!pinned.has(id)){count++;bytes+=f.bytes.byteLength;}return {count,bytes};}
     function clearUnusedImported(s){return clearUnusedExternal(s.local,s.cloud,pinnedExternal(s));}
     async function external(s, name, bytes, key, job = null, manual = true) {
         if(!active(s)||(job&&job!==s.cloudLoad))return;
@@ -3009,6 +3018,8 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
     function fitPanel() {
         if (!runtimeState.open || !runtimeState.host || runtimeState.host.hidden)
             return;
+        // A control-bar fade/hide is not a reason to retain an open editor.
+        if(runtimeState.host.checkVisibility&&!runtimeState.host.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})){setOpen(false);return;}
         const sh = runtimeState.host.shadowRoot, p = sh.querySelector('.panel'), main = sh.querySelector('.content'), sub = sh.querySelector('.sub'), r = runtimeState.host.getBoundingClientRect();
         const margin = 8, gap = 4, vw = window.innerWidth, vh = window.innerHeight;
         // The primary panel is sized and positioned independently of its flyout.
@@ -3064,28 +3075,38 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
         finishSubHide(sub);
         return;
     } sub.classList.remove('visible'); sub.classList.add('leaving'); runtimeState.subHideTimer = setTimeout(() => finishSubHide(sub), menuMotionMs + 20); }
-    // Click-open settings are interactive editors, not transient hover flyouts.
-    // Their height can change (including after a switch or a reset), putting
-    // a stationary pointer outside the new rectangle. Native select/color
-    // pickers can also move focus outside the card while editing.
-    function isSettingsPage() { return viewState.menuPage === 'settings' || viewState.menuPage === 'advanced' || ['export','tools','storage','cache','cacheManage'].includes(viewState.menuPage); }
+    // Settings and flyouts share one dismissal policy. Editor pages are only
+    // special for rendering (status updates must not replace active controls).
+    function isSettingsPage() { return ['settings','advanced','export','tools','storage','cache','cacheManage'].includes(viewState.menuPage); }
+    function cancelHoverClose(){clearTimeout(runtimeState.closeTimer);runtimeState.closeTimer=0;}
     function scheduleHoverClose() {
-        clearTimeout(runtimeState.closeTimer);
-        if (!runtimeState.open || viewState.cloudOpen || isSettingsPage()) return;
-        runtimeState.closeTimer = setTimeout(() => {
-            if (runtimeState.open && !viewState.cloudOpen && !isSettingsPage() && runtimeState.host && !runtimeState.host.matches(':hover')) setOpen(false);
-        }, Math.max(220, runtimeState.hoverGraceUntil - performance.now()));
+        if(!runtimeState.open||viewState.cloudOpen||runtimeState.dragPointer!==null||runtimeState.closeTimer)return;
+        runtimeState.closeTimer=setTimeout(()=>{
+            runtimeState.closeTimer=0;
+            if(runtimeState.open&&!viewState.cloudOpen&&runtimeState.dragPointer===null&&runtimeState.host&&!runtimeState.host.matches(':hover'))setOpen(false);
+        },Math.max(220,runtimeState.hoverGraceUntil-performance.now()));
+    }
+    function menuPointerMove(e){
+        if(!runtimeState.open||!runtimeState.host||e.pointerType==='touch')return;
+        if(e.composedPath().includes(runtimeState.host))cancelHoverClose();
+        else scheduleHoverClose();
+    }
+    function releaseMenuDrag(e){
+        if(runtimeState.dragPointer===null||(e?.pointerId!=null&&runtimeState.dragPointer!==e.pointerId))return;
+        runtimeState.dragPointer=null;
+        if(!runtimeState.host?.matches(':hover'))scheduleHoverClose();
     }
     function navigateSettings(page) {
-        clearTimeout(runtimeState.closeTimer);
-        // Returning to the shorter main menu can also move it away from the
-        // pointer. Give the user time to reach it, then resume hover dismissal.
-        runtimeState.hoverGraceUntil = page === 'main' ? performance.now() + 1000 : 0;
-        viewState.menuPage = page;
+        cancelHoverClose();
+        // The new panel may move away from a stationary cursor. A bounded
+        // grace interval permits crossing the gap; it never pins the page.
+        runtimeState.hoverGraceUntil=performance.now()+750;
+        viewState.menuPage=page;
         render();
-        if (page === 'main') scheduleHoverClose();
+        scheduleHoverClose();
     }
-    function setOpen(value) { const changed = runtimeState.open !== value; runtimeState.open = value; clearTimeout(runtimeState.closeTimer); if (!value) {
+    function setOpen(value) { const changed = runtimeState.open !== value; runtimeState.open = value; cancelHoverClose(); if (!value) {
+        runtimeState.dragPointer=null;
         viewState.menuPage = 'main'; runtimeState.hoverGraceUntil = 0;
     } if (runtimeState.host) {
         const panel = runtimeState.host.shadowRoot.querySelector('.panel'), sub = runtimeState.host.shadowRoot.querySelector('.sub');
@@ -3313,9 +3334,10 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
         for (const type of ['click', 'dblclick', 'pointerdown', 'pointerup', 'mousedown', 'mouseup', 'keydown', 'keyup'])
             el.addEventListener(type, e => e.stopPropagation());
         sh.querySelector('.trigger').onclick = () => setOpen(true);
-        el.addEventListener('mouseenter', () => { clearTimeout(runtimeState.closeTimer); if (!viewState.cloudOpen)
+        el.addEventListener('mouseenter', () => { cancelHoverClose(); if (!viewState.cloudOpen)
             setOpen(true); });
         el.addEventListener('mouseleave', scheduleHoverClose);
+        el.addEventListener('pointerdown',e=>{if(e.composedPath()[0]?.matches?.('input[type=range]')){runtimeState.dragPointer=e.pointerId;cancelHoverClose();}});
         sh.querySelector('.file').onchange = e => { const s = viewState.fileTarget; viewState.fileTarget=null; if (active(s))
             void localFiles(s, [...e.target.files]); e.target.value = ''; };
         sh.querySelector('.content').addEventListener('scroll', fitPanel, { passive: true });
@@ -3388,7 +3410,8 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
         header.append(back, reset);
         p.append(header);
         const group=(label,kind)=>{const h=node('div','group-label',label);if(kind)h.dataset.assControl=kind;p.append(h);};
-        const row = (label, control, kind) => { const r = node('div', 'settings'); if(kind)r.dataset.assControl=kind; r.append(node('span', '', label), control); p.append(r); };
+        let rowParent=p;
+        const row = (label, control, kind) => { const r = node('div', 'settings'); if(kind)r.dataset.assControl=kind; r.append(node('span', '', label), control); rowParent.append(r); };
         const select = (opts, value, change) => { const x = node('select'); for (const [val, label] of opts) {
             const o = node('option', '', label);
             o.value = val;
@@ -3452,12 +3475,13 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
         input.onchange = () => change(Number(input.value) || 0);
         shift.append(minus, input, plus);
         row('偏移时间（秒）', shift);
-        if(s.local.has(s.selection)||s.cloud.has(s.selection))row('外挂编码', select(['auto', 'utf-8', 'gb18030', 'utf-16le', 'utf-16be', 'big5'].map(x => [x, x === 'auto' ? '自动检测' : x]), s.encoding, v => { const previous=s.encoding;s.encoding=v; const f = s.local.get(s.selection) || s.cloud.get(s.selection); if (f)
-            void external(s, f.name, f.bytes, s.selection, null, false).catch(e => {if(active(s)&&s.encoding===v){s.encoding=previous;status(s,e.message);render();}}); }));
-        const root=rootSession(s),assSlots=(root.dualEnabled?[root,root.secondary]:[root]).filter(slot=>slot.assText&&slot.track);
-        if(assSlots.length){
-        group('ASS 原始特效');
-        row('ASS 原始特效',toggleControl('ASS 原始特效',viewState.prefs.assEffects,'主副字幕均支持原始特效与繁简转换；同步模式按上下区域等比缩放，关闭同步保留原始位置。首次开启后加载引擎与 CJK 字体，后续优先使用持久化缓存。',next=>{viewState.prefs.assEffects=next;const root=rootSession(s);root.assFailure=null;root.secondary.assFailure=null;applyStyle(s);render();}));
+        row('外挂编码', select(['auto', 'utf-8', 'gb18030', 'utf-16le', 'utf-16be', 'big5'].map(x => [x, x === 'auto' ? '自动检测' : x]), s.encoding, v => { const previous=s.encoding;s.encoding=v; const f = s.local.get(s.selection) || s.cloud.get(s.selection); if (f)
+            void external(s, f.name, f.bytes, s.selection, null, false).catch(e => {if(active(s)&&s.encoding===v){s.encoding=previous;status(s,e.message);render();}}); }),'encoding');
+        const root=rootSession(s),assSlots=root.dualEnabled?[root,root.secondary]:[root];
+        const assGroup=node('div');assGroup.dataset.assControl='ass';p.append(assGroup);
+        const assHead=node('div','group-label','ASS 原始特效');assGroup.append(assHead);rowParent=assGroup;
+
+        row('ASS 原始特效',toggleControl('ASS 原始特效',viewState.prefs.assEffects,'主副字幕均支持原始特效与繁简转换；同步模式按上下区域等比缩放，关闭同步保留原始位置。首次开启后加载引擎与 CJK 字体，后续优先使用持久化缓存。',next=>{viewState.prefs.assEffects=next;const root=rootSession(s);root.assFailure=null;root.secondary.assFailure=null;applyStyle(s);render();}),'ass-toggle');
         if(viewState.prefs.assEffects){
         // Each role has its own persisted scale; linked positioning never links fonts.
         for(const slot of [rootSession(s),rootSession(s).secondary]){
@@ -3470,12 +3494,12 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
         }
             const fontInput=node('input');fontInput.type='file';fontInput.accept='.ttf,.otf';fontInput.multiple=true;fontInput.hidden=true;
             const fontLabel=node('div','head',`本页本地字体：${localAssFontCount()} 个（不保存、不上传）`);fontLabel.setAttribute('role','status');
-            const choose=button('选择本地 ASS 字体…',()=>fontInput.click()),clear=button('清除本地 ASS 字体',()=>void changeFonts([]));clear.hidden=!localAssFontCount();
+            const choose=button('选择本地 ASS 字体…',()=>fontInput.click()),clear=button('清除本地 ASS 字体',()=>void changeFonts([]));clear.hidden=!localAssFontCount();choose.dataset.assControl='ass-toggle';
             const changeFonts=async files=>{choose.disabled=clear.disabled=true;try{await replaceLocalAssFonts(files);fontLabel.textContent=`本页本地字体：${localAssFontCount()} 个（不保存、不上传）`;}catch(e){fontLabel.textContent='字体加载失败：'+e.message;}finally{choose.disabled=false;clear.disabled=false;clear.hidden=!localAssFontCount();}};
             fontInput.onchange=()=>{const files=Array.from(fontInput.files||[]);fontInput.value='';if(files.length)void changeFonts(files);};
-            p.append(fontInput,choose,clear,fontLabel);
-            for(const slot of assSlots){const diagnostic=button('',showAssDiagnostic);diagnostic.dataset.assStatus=slot===s?'true':slot.owner?'secondary':'primary';diagnostic.setAttribute('aria-label',`${slot.owner?'副':'主'}字幕 ASS 特效诊断`);p.append(diagnostic);}}}
-        else if(localAssFontCount()){p.append(button('清除本地 ASS 字体',()=>void replaceLocalAssFonts([]).then(render)));}
+            assGroup.append(fontInput,choose,clear,fontLabel);
+            for(const slot of assSlots){const diagnostic=button('',showAssDiagnostic);diagnostic.dataset.assStatus=slot===s?'true':slot.owner?'secondary':'primary';diagnostic.setAttribute('aria-label',`${slot.owner?'副':'主'}字幕 ASS 特效诊断`);assGroup.append(diagnostic);}}else if(localAssFontCount()){assGroup.append(button('清除本地 ASS 字体',()=>void replaceLocalAssFonts([]).then(render)));}
+        rowParent=p;
         p.append(node('div','sep'),button('存储与自动化 ›',()=>navigateSettings('storage')));
     }
     function renderStorage(s,p) {
@@ -3509,7 +3533,7 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
                 if(!confirm('删除此范围的持久化缓存？已加载的字幕不受影响。'))return;
                 for(const b of list.querySelectorAll('button'))b.disabled=true;
                 if(!await diskDeleteScope(asset,id)){list.append(node('div','settings','删除失败'));for(const b of list.querySelectorAll('button'))b.disabled=false;return;}
-                await refresh();
+                await refresh();await refreshTotal();
             };
             scopes.sort((a,b)=>Number(b.asset===root.diskAsset)-Number(a.asset===root.diskAsset)||b.bytes-a.bytes);
             for(const e of scopes){
@@ -3524,9 +3548,9 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
                 }
             }
             updateTrackCache(root,true);fitPanel();
-        };void refresh();
+        };
         p.append(node('div','sep'),node('div','group-label','全部缓存'));
-        appendCacheRow(p,{
+        const refreshTotal=appendCacheRow(p,{
             label:'字幕缓存',read:diskStats,clear:async()=>{const ok=await diskClear();if(ok)await refresh();return ok;},
             prompt:'清空本地内嵌字幕缓存？当前已显示字幕不受影响。',
             detail:x=>`已用 ${formatCacheSize(x.bytes)} / ${DISK_LIMIT / MiB} MiB · ${x.assets} 个媒体版本`,
@@ -3538,6 +3562,7 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
             detail:x=>`${x.count}/4 个资源 · 90 天有效 · 与字幕缓存独立`,
             unavailable:'引擎缓存不可用，将使用网络加载'
         });
+        void refresh();
     }
     const formatCacheSize=bytes=>bytes===0?'0 B':bytes<1024?`${bytes} B`:bytes<MiB?`${(bytes/1024).toFixed(1)} KiB`:`${(bytes/MiB).toFixed(1)} MiB`;
     function appendCacheRow(parent,{label,read,clear,prompt,detail,unavailable}) {
@@ -3559,6 +3584,7 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
             finally{button.disabled=false;}
             if(!ok&&size.isConnected){size.textContent='清理失败';size.title='清理'+label+'失败';}
         };
+        return refresh;
     }
     function renderAdvanced(s,p) {
         const header=node('div','setting-head'), back=node('button','','‹ 高级样式'), reset=node('button','','恢复默认样式 ↻');
@@ -3597,7 +3623,7 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
         parent('外挂字幕', 'external', ext?.name || '');
         parent('繁简转换', 'conversion', ({ original: '原始字幕', simplified: '简体', traditional: '繁体' })[viewState.prefs.conversion]);
         const toolsEntry=button(root.exportJob?`字幕工具（${root.exportJob.percent??0}%） ›`:'字幕工具 ›',()=>navigateSettings('tools'));toolsEntry.dataset.toolsEntry='true';p.append(toolsEntry);
-        p.append(node('div', 'sep'), button('字幕设置 ›', () => navigateSettings('settings')));if(s.selection)p.append(button(root.dualEnabled ? (s.owner?'关闭副字幕':'关闭主字幕') : '关闭字幕', () => closeByUser(s)));
+        p.append(node('div', 'sep'), button('字幕设置 ›', () => navigateSettings('settings')));if(s.selection||s.cloudLoad||s.localImport||s.autoJob||s.awaitingSource||(!s.autoCancelled&&!s.owner&&viewState.prefs.autoMatch))p.append(button(root.dualEnabled ? (s.owner?'关闭副字幕':'关闭主字幕') : '关闭字幕', () => closeByUser(s)));
     }
     function renderTools(root,p) {
         const header=node('div','setting-head');header.append(button('‹ 字幕工具',()=>navigateSettings('main')));p.append(header);
@@ -3981,6 +4007,10 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
             });
             this.observer.observe(instanceRoot, { childList: true, subtree: true });
             this.listen(document, 'fullscreenchange', tick);
+            this.listen(document,'pointermove',menuPointerMove,{capture:true,passive:true});
+            this.listen(document,'pointerup',releaseMenuDrag,true);
+            this.listen(document,'pointercancel',releaseMenuDrag,true);
+            this.listen(window,'blur',releaseMenuDrag);
             this.listen(document, 'pointerdown', e => { if (runtimeState.open && runtimeState.host && !e.composedPath().includes(runtimeState.host))
                 setOpen(false); }, true);
             // Page replacement can remove the focused control. Escape must
@@ -4007,7 +4037,7 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
                 release();
             init(null);
             releaseAssAssets();
-            clearTimeout(runtimeState.closeTimer);
+            cancelHoverClose();
             clearTimeout(runtimeState.panelHideTimer);
             clearTimeout(runtimeState.subHideTimer);
             runtimeState.host?.remove();

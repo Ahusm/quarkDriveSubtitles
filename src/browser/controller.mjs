@@ -1,6 +1,6 @@
 import { updateTrackCache } from '../ui/track-cache.mjs';
 import { removeDuplicateHosts, runtimeState } from './runtime.mjs';
-import { fitPanel, setOpen, validHostSafe } from '../ui/geometry.mjs';
+import { fitPanel, setOpen, validHostSafe, menuPointerMove, releaseMenuDrag, cancelHoverClose } from '../ui/geometry.mjs';
 import { makeHost, render } from '../ui/menu.mjs';
 import { showProgress } from '../ui/progress.mjs';
 import { autoFind, choiceState, closeByUser, restoreChoice, startChoice } from './choice-controller.mjs';
@@ -247,6 +247,10 @@ import { instanceAttr, instanceRoot } from './bootstrap.mjs';
             });
             this.observer.observe(instanceRoot, { childList: true, subtree: true });
             this.listen(document, 'fullscreenchange', tick);
+            this.listen(document,'pointermove',menuPointerMove,{capture:true,passive:true});
+            this.listen(document,'pointerup',releaseMenuDrag,true);
+            this.listen(document,'pointercancel',releaseMenuDrag,true);
+            this.listen(window,'blur',releaseMenuDrag);
             this.listen(document, 'pointerdown', e => { if (runtimeState.open && runtimeState.host && !e.composedPath().includes(runtimeState.host))
                 setOpen(false); }, true);
             // Page replacement can remove the focused control. Escape must
@@ -273,7 +277,7 @@ import { instanceAttr, instanceRoot } from './bootstrap.mjs';
                 release();
             init(null);
             releaseAssAssets();
-            clearTimeout(runtimeState.closeTimer);
+            cancelHoverClose();
             clearTimeout(runtimeState.panelHideTimer);
             clearTimeout(runtimeState.subHideTimer);
             runtimeState.host?.remove();

@@ -1,4 +1,4 @@
-import { externalCacheStats, planExternalCache, clearUnusedExternal } from '../core/external-cache.mjs';
+import { planExternalCache, clearUnusedExternal } from '../core/external-cache.mjs';
 import { active, otherSlot, rootSession, status } from './session-utils.mjs';
 import { MAX_SUB, assert, cancelled } from '../core/transport.mjs';
 import { decodeFile, parseExternal } from '../parsers/external.mjs';
@@ -13,7 +13,7 @@ import { viewState } from '../ui/style.mjs';
 
     // ---- 13. External subtitles and cloud browsing ----
     function pinnedExternal(s){const root=rootSession(s);return new Set([root.selection,root.secondary.selection]);}
-    function importedExternalStats(s){return externalCacheStats(s.local,s.cloud);}
+    function importedExternalStats(s){const pinned=pinnedExternal(s);let count=0,bytes=0;for(const map of [s.local,s.cloud])for(const [id,f] of map)if(!pinned.has(id)){count++;bytes+=f.bytes.byteLength;}return {count,bytes};}
     function clearUnusedImported(s){return clearUnusedExternal(s.local,s.cloud,pinnedExternal(s));}
     async function external(s, name, bytes, key, job = null, manual = true) {
         if(!active(s)||(job&&job!==s.cloudLoad))return;

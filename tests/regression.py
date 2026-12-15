@@ -43,7 +43,7 @@ with sync_playwright() as pw:
  check(h.count()==1 and p.locator('.Toolbar--subtitles-box--test').is_hidden(),'native unified toolbar')
  p.add_script_tag(content=source);check(h.count()==1,'duplicate script injection')
  # Turn on secondary and load separate embedded track.
- main();h.get_by_role('switch',name='双字幕',exact=True).click();p.locator('.parent[data-kind=embedded]').hover();p.locator('[data-track-id]').nth(1).click();waittracks(2)
+ main();h.get_by_role('switch',name='双字幕',exact=True).click();p.locator('.parent[data-kind=embedded]').hover();p.locator('[data-track-id]').first.click();waittracks(2)
  p.evaluate("document.querySelector('video').currentTime=2");p.wait_for_timeout(500)
  check(len(showtracks())==2 and all(t['active'] for t in showtracks()),'dual active video cues')
  check(stored('qds-subtitle-choice-v1')['secondaryVideos'][fid]['track']['id']!=stored('qds-subtitle-choice-v1')['videos'][fid]['track']['id'],'per-video dual memory')

@@ -1,7 +1,7 @@
 import { embeddedCodecSupported } from '../core/identity.mjs';
 import { trackCacheBadge, trackCacheRow, updateTrackCache } from './track-cache.mjs';
 import { HOST_ID, runtimeState } from '../browser/runtime.mjs';
-import { closeDialog, fitPanel, hideSub, isSettingsPage, navigateSettings, openCloud, scheduleHoverClose, setOpen } from './geometry.mjs';
+import { closeDialog, fitPanel, hideSub, isSettingsPage, navigateSettings, openCloud, scheduleHoverClose, cancelHoverClose, setOpen } from './geometry.mjs';
 import { applyStyle, button, node, viewState } from './style.mjs';
 import { active, otherSlot, rootSession, selectedSlot, status, title } from '../browser/session-utils.mjs';
 import { browse, external, loadCloud, localFiles, importedExternalStats, clearUnusedImported } from '../browser/external.mjs';
@@ -129,9 +129,10 @@ import { showProgress } from './progress.mjs';
         for (const type of ['click', 'dblclick', 'pointerdown', 'pointerup', 'mousedown', 'mouseup', 'keydown', 'keyup'])
             el.addEventListener(type, e => e.stopPropagation());
         sh.querySelector('.trigger').onclick = () => setOpen(true);
-        el.addEventListener('mouseenter', () => { clearTimeout(runtimeState.closeTimer); if (!viewState.cloudOpen)
+        el.addEventListener('mouseenter', () => { cancelHoverClose(); if (!viewState.cloudOpen)
             setOpen(true); });
         el.addEventListener('mouseleave', scheduleHoverClose);
+        el.addEventListener('pointerdown',e=>{if(e.composedPath()[0]?.matches?.('input[type=range]')){runtimeState.dragPointer=e.pointerId;cancelHoverClose();}});
         sh.querySelector('.file').onchange = e => { const s = viewState.fileTarget; viewState.fileTarget=null; if (active(s))
             void localFiles(s, [...e.target.files]); e.target.value = ''; };
         sh.querySelector('.content').addEventListener('scroll', fitPanel, { passive: true });
@@ -204,7 +205,8 @@ import { showProgress } from './progress.mjs';
         header.append(back, reset);
         p.append(header);
         const group=(label,kind)=>{const h=node('div','group-label',label);if(kind)h.dataset.assControl=kind;p.append(h);};
-        const row = (label, control, kind) => { const r = node('div', 'settings'); if(kind)r.dataset.assControl=kind; r.append(node('span', '', label), control); p.append(r); };
+        let rowParent=p;
+        const row = (label, control, kind) => { const r = node('div', 'settings'); if(kind)r.dataset.assControl=kind; r.append(node('span', '', label), control); rowParent.append(r); };
         const select = (opts, value, change) => { const x = node('select'); for (const [val, label] of opts) {
             const o = node('option', '', label);
             o.value = val;
@@ -268,12 +270,13 @@ import { showProgress } from './progress.mjs';
         input.onchange = () => change(Number(input.value) || 0);
         shift.append(minus, input, plus);
         row('偏移时间（秒）', shift);
-        if(s.local.has(s.selection)||s.cloud.has(s.selection))row('外挂编码', select(['auto', 'utf-8', 'gb18030', 'utf-16le', 'utf-16be', 'big5'].map(x => [x, x === 'auto' ? '自动检测' : x]), s.encoding, v => { const previous=s.encoding;s.encoding=v; const f = s.local.get(s.selection) || s.cloud.get(s.selection); if (f)
-            void external(s, f.name, f.bytes, s.selection, null, false).catch(e => {if(active(s)&&s.encoding===v){s.encoding=previous;status(s,e.message);render();}}); }));
-        const root=rootSession(s),assSlots=(root.dualEnabled?[root,root.secondary]:[root]).filter(slot=>slot.assText&&slot.track);
-        if(assSlots.length){
-        group('ASS 原始特效');
-        row('ASS 原始特效',toggleControl('ASS 原始特效',viewState.prefs.assEffects,'主副字幕均支持原始特效与繁简转换；同步模式按上下区域等比缩放，关闭同步保留原始位置。首次开启后加载引擎与 CJK 字体，后续优先使用持久化缓存。',next=>{viewState.prefs.assEffects=next;const root=rootSession(s);root.assFailure=null;root.secondary.assFailure=null;applyStyle(s);render();}));
+        row('外挂编码', select(['auto', 'utf-8', 'gb18030', 'utf-16le', 'utf-16be', 'big5'].map(x => [x, x === 'auto' ? '自动检测' : x]), s.encoding, v => { const previous=s.encoding;s.encoding=v; const f = s.local.get(s.selection) || s.cloud.get(s.selection); if (f)
+            void external(s, f.name, f.bytes, s.selection, null, false).catch(e => {if(active(s)&&s.encoding===v){s.encoding=previous;status(s,e.message);render();}}); }),'encoding');
+        const root=rootSession(s),assSlots=root.dualEnabled?[root,root.secondary]:[root];
+        const assGroup=node('div');assGroup.dataset.assControl='ass';p.append(assGroup);
+        const assHead=node('div','group-label','ASS 原始特效');assGroup.append(assHead);rowParent=assGroup;
+
+        row('ASS 原始特效',toggleControl('ASS 原始特效',viewState.prefs.assEffects,'主副字幕均支持原始特效与繁简转换；同步模式按上下区域等比缩放，关闭同步保留原始位置。首次开启后加载引擎与 CJK 字体，后续优先使用持久化缓存。',next=>{viewState.prefs.assEffects=next;const root=rootSession(s);root.assFailure=null;root.secondary.assFailure=null;applyStyle(s);render();}),'ass-toggle');
         if(viewState.prefs.assEffects){
         // Each role has its own persisted scale; linked positioning never links fonts.
         for(const slot of [rootSession(s),rootSession(s).secondary]){
@@ -286,12 +289,12 @@ import { showProgress } from './progress.mjs';
         }
             const fontInput=node('input');fontInput.type='file';fontInput.accept='.ttf,.otf';fontInput.multiple=true;fontInput.hidden=true;
             const fontLabel=node('div','head',`本页本地字体：${localAssFontCount()} 个（不保存、不上传）`);fontLabel.setAttribute('role','status');
-            const choose=button('选择本地 ASS 字体…',()=>fontInput.click()),clear=button('清除本地 ASS 字体',()=>void changeFonts([]));clear.hidden=!localAssFontCount();
+            const choose=button('选择本地 ASS 字体…',()=>fontInput.click()),clear=button('清除本地 ASS 字体',()=>void changeFonts([]));clear.hidden=!localAssFontCount();choose.dataset.assControl='ass-toggle';
             const changeFonts=async files=>{choose.disabled=clear.disabled=true;try{await replaceLocalAssFonts(files);fontLabel.textContent=`本页本地字体：${localAssFontCount()} 个（不保存、不上传）`;}catch(e){fontLabel.textContent='字体加载失败：'+e.message;}finally{choose.disabled=false;clear.disabled=false;clear.hidden=!localAssFontCount();}};
             fontInput.onchange=()=>{const files=Array.from(fontInput.files||[]);fontInput.value='';if(files.length)void changeFonts(files);};
-            p.append(fontInput,choose,clear,fontLabel);
-            for(const slot of assSlots){const diagnostic=button('',showAssDiagnostic);diagnostic.dataset.assStatus=slot===s?'true':slot.owner?'secondary':'primary';diagnostic.setAttribute('aria-label',`${slot.owner?'副':'主'}字幕 ASS 特效诊断`);p.append(diagnostic);}}}
-        else if(localAssFontCount()){p.append(button('清除本地 ASS 字体',()=>void replaceLocalAssFonts([]).then(render)));}
+            assGroup.append(fontInput,choose,clear,fontLabel);
+            for(const slot of assSlots){const diagnostic=button('',showAssDiagnostic);diagnostic.dataset.assStatus=slot===s?'true':slot.owner?'secondary':'primary';diagnostic.setAttribute('aria-label',`${slot.owner?'副':'主'}字幕 ASS 特效诊断`);assGroup.append(diagnostic);}}else if(localAssFontCount()){assGroup.append(button('清除本地 ASS 字体',()=>void replaceLocalAssFonts([]).then(render)));}
+        rowParent=p;
         p.append(node('div','sep'),button('存储与自动化 ›',()=>navigateSettings('storage')));
     }
     function renderStorage(s,p) {
@@ -325,7 +328,7 @@ import { showProgress } from './progress.mjs';
                 if(!confirm('删除此范围的持久化缓存？已加载的字幕不受影响。'))return;
                 for(const b of list.querySelectorAll('button'))b.disabled=true;
                 if(!await diskDeleteScope(asset,id)){list.append(node('div','settings','删除失败'));for(const b of list.querySelectorAll('button'))b.disabled=false;return;}
-                await refresh();
+                await refresh();await refreshTotal();
             };
             scopes.sort((a,b)=>Number(b.asset===root.diskAsset)-Number(a.asset===root.diskAsset)||b.bytes-a.bytes);
             for(const e of scopes){
@@ -340,9 +343,9 @@ import { showProgress } from './progress.mjs';
                 }
             }
             updateTrackCache(root,true);fitPanel();
-        };void refresh();
+        };
         p.append(node('div','sep'),node('div','group-label','全部缓存'));
-        appendCacheRow(p,{
+        const refreshTotal=appendCacheRow(p,{
             label:'字幕缓存',read:diskStats,clear:async()=>{const ok=await diskClear();if(ok)await refresh();return ok;},
             prompt:'清空本地内嵌字幕缓存？当前已显示字幕不受影响。',
             detail:x=>`已用 ${formatCacheSize(x.bytes)} / ${DISK_LIMIT / MiB} MiB · ${x.assets} 个媒体版本`,
@@ -354,6 +357,7 @@ import { showProgress } from './progress.mjs';
             detail:x=>`${x.count}/4 个资源 · 90 天有效 · 与字幕缓存独立`,
             unavailable:'引擎缓存不可用，将使用网络加载'
         });
+        void refresh();
     }
     const formatCacheSize=bytes=>bytes===0?'0 B':bytes<1024?`${bytes} B`:bytes<MiB?`${(bytes/1024).toFixed(1)} KiB`:`${(bytes/MiB).toFixed(1)} MiB`;
     function appendCacheRow(parent,{label,read,clear,prompt,detail,unavailable}) {
@@ -375,6 +379,7 @@ import { showProgress } from './progress.mjs';
             finally{button.disabled=false;}
             if(!ok&&size.isConnected){size.textContent='清理失败';size.title='清理'+label+'失败';}
         };
+        return refresh;
     }
     function renderAdvanced(s,p) {
         const header=node('div','setting-head'), back=node('button','','‹ 高级样式'), reset=node('button','','恢复默认样式 ↻');
@@ -413,7 +418,7 @@ import { showProgress } from './progress.mjs';
         parent('外挂字幕', 'external', ext?.name || '');
         parent('繁简转换', 'conversion', ({ original: '原始字幕', simplified: '简体', traditional: '繁体' })[viewState.prefs.conversion]);
         const toolsEntry=button(root.exportJob?`字幕工具（${root.exportJob.percent??0}%） ›`:'字幕工具 ›',()=>navigateSettings('tools'));toolsEntry.dataset.toolsEntry='true';p.append(toolsEntry);
-        p.append(node('div', 'sep'), button('字幕设置 ›', () => navigateSettings('settings')));if(s.selection)p.append(button(root.dualEnabled ? (s.owner?'关闭副字幕':'关闭主字幕') : '关闭字幕', () => closeByUser(s)));
+        p.append(node('div', 'sep'), button('字幕设置 ›', () => navigateSettings('settings')));if(s.selection||s.cloudLoad||s.localImport||s.autoJob||s.awaitingSource||(!s.autoCancelled&&!s.owner&&viewState.prefs.autoMatch))p.append(button(root.dualEnabled ? (s.owner?'关闭副字幕':'关闭主字幕') : '关闭字幕', () => closeByUser(s)));
     }
     function renderTools(root,p) {
         const header=node('div','setting-head');header.append(button('‹ 字幕工具',()=>navigateSettings('main')));p.append(header);

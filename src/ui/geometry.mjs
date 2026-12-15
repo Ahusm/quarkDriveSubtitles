@@ -11,6 +11,8 @@ import { browse } from '../browser/external.mjs';
     function fitPanel() {
         if (!runtimeState.open || !runtimeState.host || runtimeState.host.hidden)
             return;
+        // A control-bar fade/hide is not a reason to retain an open editor.
+        if(runtimeState.host.checkVisibility&&!runtimeState.host.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})){setOpen(false);return;}
         const sh = runtimeState.host.shadowRoot, p = sh.querySelector('.panel'), main = sh.querySelector('.content'), sub = sh.querySelector('.sub'), r = runtimeState.host.getBoundingClientRect();
         const margin = 8, gap = 4, vw = window.innerWidth, vh = window.innerHeight;
         // The primary panel is sized and positioned independently of its flyout.
@@ -66,28 +68,38 @@ import { browse } from '../browser/external.mjs';
         finishSubHide(sub);
         return;
     } sub.classList.remove('visible'); sub.classList.add('leaving'); runtimeState.subHideTimer = setTimeout(() => finishSubHide(sub), menuMotionMs + 20); }
-    // Click-open settings are interactive editors, not transient hover flyouts.
-    // Their height can change (including after a switch or a reset), putting
-    // a stationary pointer outside the new rectangle. Native select/color
-    // pickers can also move focus outside the card while editing.
-    function isSettingsPage() { return viewState.menuPage === 'settings' || viewState.menuPage === 'advanced' || ['export','tools','storage','cache','cacheManage'].includes(viewState.menuPage); }
+    // Settings and flyouts share one dismissal policy. Editor pages are only
+    // special for rendering (status updates must not replace active controls).
+    function isSettingsPage() { return ['settings','advanced','export','tools','storage','cache','cacheManage'].includes(viewState.menuPage); }
+    function cancelHoverClose(){clearTimeout(runtimeState.closeTimer);runtimeState.closeTimer=0;}
     function scheduleHoverClose() {
-        clearTimeout(runtimeState.closeTimer);
-        if (!runtimeState.open || viewState.cloudOpen || isSettingsPage()) return;
-        runtimeState.closeTimer = setTimeout(() => {
-            if (runtimeState.open && !viewState.cloudOpen && !isSettingsPage() && runtimeState.host && !runtimeState.host.matches(':hover')) setOpen(false);
-        }, Math.max(220, runtimeState.hoverGraceUntil - performance.now()));
+        if(!runtimeState.open||viewState.cloudOpen||runtimeState.dragPointer!==null||runtimeState.closeTimer)return;
+        runtimeState.closeTimer=setTimeout(()=>{
+            runtimeState.closeTimer=0;
+            if(runtimeState.open&&!viewState.cloudOpen&&runtimeState.dragPointer===null&&runtimeState.host&&!runtimeState.host.matches(':hover'))setOpen(false);
+        },Math.max(220,runtimeState.hoverGraceUntil-performance.now()));
+    }
+    function menuPointerMove(e){
+        if(!runtimeState.open||!runtimeState.host||e.pointerType==='touch')return;
+        if(e.composedPath().includes(runtimeState.host))cancelHoverClose();
+        else scheduleHoverClose();
+    }
+    function releaseMenuDrag(e){
+        if(runtimeState.dragPointer===null||(e?.pointerId!=null&&runtimeState.dragPointer!==e.pointerId))return;
+        runtimeState.dragPointer=null;
+        if(!runtimeState.host?.matches(':hover'))scheduleHoverClose();
     }
     function navigateSettings(page) {
-        clearTimeout(runtimeState.closeTimer);
-        // Returning to the shorter main menu can also move it away from the
-        // pointer. Give the user time to reach it, then resume hover dismissal.
-        runtimeState.hoverGraceUntil = page === 'main' ? performance.now() + 1000 : 0;
-        viewState.menuPage = page;
+        cancelHoverClose();
+        // The new panel may move away from a stationary cursor. A bounded
+        // grace interval permits crossing the gap; it never pins the page.
+        runtimeState.hoverGraceUntil=performance.now()+750;
+        viewState.menuPage=page;
         render();
-        if (page === 'main') scheduleHoverClose();
+        scheduleHoverClose();
     }
-    function setOpen(value) { const changed = runtimeState.open !== value; runtimeState.open = value; clearTimeout(runtimeState.closeTimer); if (!value) {
+    function setOpen(value) { const changed = runtimeState.open !== value; runtimeState.open = value; cancelHoverClose(); if (!value) {
+        runtimeState.dragPointer=null;
         viewState.menuPage = 'main'; runtimeState.hoverGraceUntil = 0;
     } if (runtimeState.host) {
         const panel = runtimeState.host.shadowRoot.querySelector('.panel'), sub = runtimeState.host.shadowRoot.querySelector('.sub');
@@ -132,4 +144,4 @@ import { browse } from '../browser/external.mjs';
     function openCloud(s) { cancelAuto(s); viewState.cloudTarget = s; s = rootSession(s); viewState.cloudChoice = null; viewState.cloudOpen = true; s.browsing = true; setOpen(false); render(); const d = runtimeState.host.shadowRoot.querySelector('dialog'); if (!d.open)
         d.showModal(); void browse(s, null); }
 
-export { validHostSafe, isSettingsPage, closeDialog, setOpen, scheduleHoverClose, fitPanel, navigateSettings, openCloud, hideSub };
+export { validHostSafe, isSettingsPage, closeDialog, setOpen, scheduleHoverClose, cancelHoverClose, menuPointerMove, releaseMenuDrag, fitPanel, navigateSettings, openCloud, hideSub };
