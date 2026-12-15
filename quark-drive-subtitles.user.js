@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         夸克网盘网页字幕增强
 // @namespace    local.quark.drive.subtitles
-// @version      0.3.0
-// @description  原播放器内嵌 tx3g 字幕、外挂字幕、网盘字幕选择、同目录匹配及双字幕
+// @version      0.3.1
+// @description  原播放器内嵌 tx3g 字幕、外挂字幕、网盘字幕选择、同目录匹配、双字幕及高级样式
 // @match        https://pan.quark.cn/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_registerMenuCommand
@@ -940,9 +940,64 @@
             return matchingLanguage[0];
         return null;
     }
+    // ---- Caption style schema (shared by native cues, measurement and settings) ----
+    const FONT_OPTIONS = Object.freeze({
+        default: ['默认字体', ''],
+        sans: ['无衬线', 'Arial, "Microsoft YaHei", "PingFang SC", sans-serif'],
+        yahei: ['微软雅黑', '"Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif'],
+        heiti: ['黑体', 'SimHei, "Heiti SC", "Noto Sans CJK SC", sans-serif'],
+        song: ['宋体', 'SimSun, Songti SC, "Noto Serif CJK SC", serif'],
+        kai: ['楷体', 'KaiTi, "Kaiti SC", "Noto Serif CJK SC", serif'],
+        serif: ['衬线', '"Times New Roman", SimSun, serif'],
+        mono: ['等宽', 'Consolas, monospace']
+    });
+    const defaults = Object.freeze({ color: '#ffffff', x: 50, y: 100, size: 'normal', opacity: 50, conversion: 'original', autoMatch: true, secondaryX: 50, secondaryY: 8, secondarySync: false, secondaryGap: 1, font: 'default', bold: false, outlineWidth: 0, outlineColor: '#000000', shadow: 0 });
+    const clampPercent = v => Math.max(0, Math.min(100, v));
+    const sizeFactors = Object.freeze({small:.75, normal:1, large:1.3, huge:1.6});
+    const validColor = x => typeof x === 'string' && /^#[0-9a-f]{6}$/i.test(x);
+    function normalizeStyle(x) {
+        const out = {...defaults};
+        if (!x || typeof x !== 'object') return out;
+        for (const key of ['color','outlineColor']) if (validColor(x[key])) out[key]=x[key];
+        for (const key of ['x','y','opacity','secondaryX','secondaryY','shadow']) if (Number.isFinite(x[key])) out[key]=clampPercent(x[key]);
+        if (!Number.isFinite(x.y) && ['top','middle','bottom'].includes(x.position)) out.y={top:8,middle:50,bottom:100}[x.position];
+        if (Object.hasOwn(sizeFactors,x.size)) out.size=x.size;
+        if (conversionModes.includes(x.conversion)) out.conversion=x.conversion;
+        for (const key of ['autoMatch','secondarySync','bold']) if (typeof x[key]==='boolean') out[key]=x[key];
+        if (Number.isFinite(x.secondaryGap)) out.secondaryGap=Math.max(0,Math.min(10,x.secondaryGap));
+        if (typeof x.font==='string' && Object.hasOwn(FONT_OPTIONS,x.font)) out.font=x.font;
+        if (Number.isFinite(x.outlineWidth)) out.outlineWidth=Math.round(Math.max(0,Math.min(4,x.outlineWidth))*2)/2;
+        return out;
+    }
+    function readStyle(storage) {
+        try { return normalizeStyle(JSON.parse(storage.getItem('qds-subtitle-style') || '{}')); }
+        catch { return {...defaults}; }
+    }
+    // WebVTT supports text-shadow but not -webkit-text-stroke. Use a circular
+    // set of zero-blur shadows, plus an optional independent soft shadow.
+    function captionShadow(style) {
+        const parts=[];
+        const r=style.outlineWidth;
+        if(r>0) {
+            const count=r>2?16:8;
+            for(let i=0;i<count;i++) {
+                const a=2*Math.PI*i/count;
+                parts.push(`${+(r*Math.cos(a)).toFixed(2)}px ${+(r*Math.sin(a)).toFixed(2)}px 0 ${style.outlineColor}`);
+            }
+        }
+        if(style.shadow>0) parts.push(`0 2px 4px rgba(0,0,0,${style.shadow/100})`);
+        return parts.join(', ') || 'none';
+    }
+    function captionCss(style) {
+        const font=FONT_OPTIONS[style.font][1];
+        return `color:${style.color};background-color:rgba(0,0,0,${1-style.opacity/100});font-size:${sizeFactors[style.size]*100}%;${font?`font-family:${font};`:''}${style.bold?'font-weight:bold;':''}text-shadow:${captionShadow(style)};`;
+    }
+    function measureFont(style,h) {
+        return `${style.bold?'bold ':''}${Math.max(12,h*.05)*sizeFactors[style.size]}px ${FONT_OPTIONS[style.font][1] || 'sans-serif'}`;
+    }
     // Node test harness imports the exact shipped implementation, not a copy.
     if (typeof module === 'object' && module.exports) {
-        module.exports = { directorySubtitles, listSubtitleFolder, autoMatches, automaticAllowed, readChoices, saveChoice, matchPreference, trackIdentity, validChoice, diskOpen, diskGet, diskPut, diskDrop, diskStats, diskClear, assetKey, windowKey, windowEntries, mergeWindow, convertChinese, cueText, trackDescription, request, readRange, readMoov, parseMetadata, compactMoov, packMoov, unpackMoov, storeMoov, indexTrack, extract, decode, decodeFile, parseExternal, pool, ranges, matching, listFolder, cloudFile };
+        module.exports = { normalizeStyle, readStyle, captionShadow, captionCss, measureFont, directorySubtitles, listSubtitleFolder, autoMatches, automaticAllowed, readChoices, saveChoice, matchPreference, trackIdentity, validChoice, diskOpen, diskGet, diskPut, diskDrop, diskStats, diskClear, assetKey, windowKey, windowEntries, mergeWindow, convertChinese, cueText, trackDescription, request, readRange, readMoov, parseMetadata, compactMoov, packMoov, unpackMoov, storeMoov, indexTrack, extract, decode, decodeFile, parseExternal, pool, ranges, matching, listFolder, cloudFile };
         return;
     }
     // ---- 09. Browser controller and lifecycle ----
@@ -956,7 +1011,7 @@
     const HOST_ID = 'quark-subtitles-menu';
     const HOST_SELECTOR = `[id="${HOST_ID}"]`;
     let session = null, host = null;
-    let open = false, closeTimer = 0, panelHideTimer = 0, subHideTimer = 0;
+    let open = false, closeTimer = 0, panelHideTimer = 0, subHideTimer = 0, hoverGraceUntil = 0;
     const videoTracks = new WeakMap();
     let controller = null;
     function removeDuplicateHosts(root = document) {
@@ -1742,31 +1797,9 @@
     }
     // ---- 14. Menu state and subtitle styling ----
     let menuPage = 'main', cloudChoice = null, cloudOpen = false, cloudTarget = null, fileTarget = null;
-    const defaults = { color: '#ffffff', x: 50, y: 100, size: 'normal', opacity: 50, conversion: 'original', autoMatch: true, secondaryX: 50, secondaryY: 8, secondarySync: false, secondaryGap: 1 };
-    const clampPercent = v => Math.max(0, Math.min(100, v));
-    let prefs = { ...defaults };
-    try {
-        const x = JSON.parse(localStorage.getItem('qds-subtitle-style') || '{}');
-        if (/^#[0-9a-f]{6}$/i.test(x.color))
-            prefs.color = x.color;
-        if (Number.isFinite(x.x))
-            prefs.x = clampPercent(x.x);
-        if (Number.isFinite(x.y))
-            prefs.y = clampPercent(x.y);
-        else if (['top', 'middle', 'bottom'].includes(x.position))
-            prefs.y = { top: 8, middle: 50, bottom: 100 }[x.position];
-        if (['small', 'normal', 'large', 'huge'].includes(x.size))
-            prefs.size = x.size;
-        if (Number.isFinite(x.opacity))
-            prefs.opacity = clampPercent(x.opacity);
-        if (conversionModes.includes(x.conversion))
-            prefs.conversion = x.conversion;
-        if (typeof x.autoMatch === 'boolean') prefs.autoMatch = x.autoMatch;
-        for (const key of ['secondaryX','secondaryY']) if (Number.isFinite(x[key])) prefs[key]=clampPercent(x[key]);
-        if (typeof x.secondarySync === 'boolean') prefs.secondarySync = x.secondarySync;
-        if (Number.isFinite(x.secondaryGap)) prefs.secondaryGap = Math.max(0, Math.min(10, x.secondaryGap));
-    }
-    catch { }
+    let prefs;
+    try { prefs = readStyle(localStorage); }
+    catch { prefs = {...defaults}; }
     let measureContext;
     function cueHorizontal(c, v, x) {
         // Use the available horizontal travel rather than placing a zero-width cue at an edge.
@@ -1778,9 +1811,9 @@
             try {
                 measureContext ??= document.createElement('canvas').getContext('2d');
                 if (measureContext) {
-                    measureContext.font = `${Math.max(12, h * .05) * { small: .75, normal: 1, large: 1.3, huge: 1.6 }[prefs.size]}px sans-serif`;
+                    measureContext.font = measureFont(prefs,h);
                     const width = Math.max(...c.text.split(/\r?\n/).map(line => measureContext.measureText(line).width));
-                    half = Math.min(50, Math.max(5, width / w * 50 + 3));
+                    half = Math.min(50, Math.max(5, (width+2*prefs.outlineWidth+(prefs.shadow>0?8:0)) / w * 50 + 3));
                 }
             }
             catch { }
@@ -1810,12 +1843,12 @@
         const ratio = v.videoWidth && v.videoHeight ? v.videoWidth / v.videoHeight : (v.clientWidth || 1) / (v.clientHeight || 1);
         const w = Math.max(1, Math.min(v.clientWidth || 1, (v.clientHeight || 1) * ratio));
         const h = Math.max(1, Math.min(v.clientHeight || 1, (v.clientWidth || 1) / ratio));
-        const factor = {small:.75,normal:1,large:1.3,huge:1.6}[prefs.size];
+        const factor = sizeFactors[prefs.size];
         const font = Math.max(12, h * .05) * factor;
         let rows = 0;
         try {
             measureContext ??= document.createElement('canvas').getContext('2d');
-            if (measureContext) measureContext.font = `${font}px sans-serif`;
+            if (measureContext) measureContext.font = measureFont(prefs,h);
         } catch {}
         // Account for WebVTT's centered cue box and multiline/wrapped text.
         const available = Math.max(font, w * Math.min(.9, 2 * Math.min(c.position,100-c.position) / 100));
@@ -1823,7 +1856,7 @@
             const width = measureContext ? measureContext.measureText(line).width : Array.from(line).length * font;
             rows += Math.max(1, Math.ceil(width / available));
         }
-        return Math.min(95, Math.max(1, rows * font * 1.35 / h * 100));
+        return Math.min(95, Math.max(1, (rows * font * 1.35 + 2*prefs.outlineWidth + (prefs.shadow>0?6:0)) / h * 100));
     }
     function currentCues(slot) {
         if (!slot?.track) return [];
@@ -1852,9 +1885,12 @@
         // upward to make space for the secondary, rather than overlapping it.
         const preferred = prefs.y === 100 ? hi : prefs.y + (a[0] || 0)/2;
         const boundary = lo <= hi ? Math.max(lo, Math.min(hi, preferred)) : Math.max(1, Math.min(98, hi));
-        let y = boundary;
-        for (let i=main.length-1;i>=0;i--) {
-            const c=main[i], line=Math.max(0, Math.min(100,y)); if(c.snapToLines)c.snapToLines=false; if(c.lineAlign!=='end')c.lineAlign='end'; if(c.line!==line)c.line=line; y-=a[i];
+        // Chromium can treat percentage line alignment as a top anchor even
+        // when lineAlign is "end". Explicitly position both groups from their
+        // top edges. The measured main block is reserved above the boundary.
+        let y = boundary - ah;
+        for (let i=0;i<main.length;i++) {
+            const c=main[i], line=Math.max(0, Math.min(100,y)); if(c.snapToLines)c.snapToLines=false; if(c.lineAlign!=='start')c.lineAlign='start'; if(c.line!==line)c.line=line; y+=a[i];
         }
         y = boundary + gap;
         for (let i=0;i<sub.length;i++) {
@@ -1873,7 +1909,7 @@
     } if (s.track || s.secondary?.track)
         s.video.setAttribute('data-qds-styled', '');
     else
-        s.video.removeAttribute('data-qds-styled'); style.textContent = `video[data-qds-styled]::cue {color:${prefs.color};background-color:rgba(0,0,0,${1 - prefs.opacity / 100});font-size:${{ small: 75, normal: 100, large: 130, huge: 160 }[prefs.size]}%;}`; for (const slot of [s,s.secondary].filter(Boolean)) for (const c of Array.from(slot.track?.cues || [])) positionCue(c,s.video,slot); layoutLinked(s); }
+        s.video.removeAttribute('data-qds-styled'); style.textContent = `video[data-qds-styled]::cue {${captionCss(prefs)}}`; for (const slot of [s,s.secondary].filter(Boolean)) for (const c of Array.from(slot.track?.cues || [])) positionCue(c,s.video,slot); layoutLinked(s); }
     function button(text, fn, selected = false) { const b = document.createElement('button'); b.type = 'button'; b.className = 'item'; b.textContent = text; b.setAttribute('aria-checked', String(selected)); b.addEventListener('click', fn); return b; }
     function node(tag, cls, text) { const n = document.createElement(tag); if (cls)
         n.className = cls; if (text != null)
@@ -1937,8 +1973,30 @@
         finishSubHide(sub);
         return;
     } sub.classList.remove('visible'); sub.classList.add('leaving'); subHideTimer = setTimeout(() => finishSubHide(sub), menuMotionMs + 20); }
-    function setOpen(value) { const changed = open !== value; open = value; clearTimeout(closeTimer); if (!value)
-        menuPage = 'main'; if (host) {
+    // Click-open settings are interactive editors, not transient hover flyouts.
+    // Their height can change (including after a switch or a reset), putting
+    // a stationary pointer outside the new rectangle. Native select/color
+    // pickers can also move focus outside the card while editing.
+    function isSettingsPage() { return menuPage === 'settings' || menuPage === 'advanced'; }
+    function scheduleHoverClose() {
+        clearTimeout(closeTimer);
+        if (!open || cloudOpen || isSettingsPage()) return;
+        closeTimer = setTimeout(() => {
+            if (open && !cloudOpen && !isSettingsPage() && host && !host.matches(':hover')) setOpen(false);
+        }, Math.max(220, hoverGraceUntil - performance.now()));
+    }
+    function navigateSettings(page) {
+        clearTimeout(closeTimer);
+        // Returning to the shorter main menu can also move it away from the
+        // pointer. Give the user time to reach it, then resume hover dismissal.
+        hoverGraceUntil = page === 'main' ? performance.now() + 1000 : 0;
+        menuPage = page;
+        render();
+        if (page === 'main') scheduleHoverClose();
+    }
+    function setOpen(value) { const changed = open !== value; open = value; clearTimeout(closeTimer); if (!value) {
+        menuPage = 'main'; hoverGraceUntil = 0;
+    } if (host) {
         const panel = host.shadowRoot.querySelector('.panel'), sub = host.shadowRoot.querySelector('.sub');
         host.shadowRoot.querySelector('.trigger').setAttribute('aria-expanded', String(value));
         if (value) {
@@ -2075,11 +2133,7 @@
         sh.querySelector('.trigger').onclick = () => setOpen(true);
         el.addEventListener('mouseenter', () => { clearTimeout(closeTimer); if (!cloudOpen)
             setOpen(true); });
-        el.addEventListener('mouseleave', () => { if (!cloudOpen)
-            closeTimer = setTimeout(() => { if (!cloudOpen && !el.matches(':hover'))
-                setOpen(false); }, 220); });
-        sh.addEventListener('keydown', e => { if (e.key === 'Escape' && !cloudOpen)
-            setOpen(false); });
+        el.addEventListener('mouseleave', scheduleHoverClose);
         sh.querySelector('.file').onchange = e => { const s = fileTarget; fileTarget=null; if (active(s))
             void localFiles(s, [...e.target.files]); e.target.value = ''; };
         sh.querySelector('.content').addEventListener('scroll', fitPanel, { passive: true });
@@ -2146,7 +2200,7 @@
     }
     function renderSettings(s, p) {
         const header = node('div', 'setting-head'), back = node('button', '', '‹ 字幕设置'), reset = node('button', '', '恢复默认设置 ↻');
-        back.onclick = () => { menuPage = 'main'; render(); };
+        back.onclick = () => navigateSettings('main');
         reset.onclick = () => { const root=rootSession(s); prefs = { ...defaults }; for(const slot of [root,root.secondary]) { const changed=slot.offset!==0;slot.offset=0;if(changed)refreshCues(slot);else updateConversion(slot); } applyStyle(root); render(); };
         header.append(back, reset);
         p.append(header);
@@ -2187,6 +2241,8 @@
             seg.append(b);
         }
         row('字幕大小', seg);
+        const advanced = button('高级样式 ›', () => navigateSettings('advanced'));
+        p.append(advanced);
         const opacity = node('div', 'shift'), slider = node('input'), pct = node('span', '', prefs.opacity + '%');
         slider.type = 'range';
         slider.min = 0;
@@ -2241,6 +2297,26 @@
             cacheSize.title = '清理本地字幕缓存失败';
         } };
     }
+    function renderAdvanced(s,p) {
+        const header=node('div','setting-head'), back=node('button','','‹ 高级样式'), reset=node('button','','恢复默认样式 ↻');
+        back.onclick=()=>navigateSettings('settings');
+        reset.onclick=()=>{for(const key of ['font','bold','outlineWidth','outlineColor','shadow']) prefs[key]=defaults[key];applyStyle(s);render();};
+        header.append(back,reset);p.append(header);
+        const row=(label,control)=>{const r=node('div','settings');r.append(node('span','',label),control);p.append(r);};
+        const font=node('select');font.setAttribute('aria-label','字幕字体');
+        for(const [key,[label]] of Object.entries(FONT_OPTIONS)){const o=node('option','',label);o.value=key;font.append(o);}
+        font.value=prefs.font;font.onchange=()=>{prefs.font=font.value;applyStyle(s);};row('字幕字体',font);
+        row('字幕加粗',toggleControl('字幕加粗',prefs.bold,'加粗主副字幕',next=>{prefs.bold=next;applyStyle(s);}));
+        const color=node('input');color.type='color';color.value=prefs.outlineColor;color.setAttribute('aria-label','描边颜色');
+        color.oninput=()=>{prefs.outlineColor=color.value;applyStyle(s);};row('描边颜色',color);
+        const range=(key,label,max,step,unit)=>{
+            const control=node('div','shift position-control'), slider=node('input'), pct=node('span','position-value',prefs[key]+unit);
+            slider.type='range';slider.min=0;slider.max=max;slider.step=step;slider.value=prefs[key];slider.setAttribute('aria-label',label);
+            slider.oninput=()=>{prefs[key]=+slider.value;pct.textContent=prefs[key]+unit;applyStyle(s);};control.append(slider,pct);row(label,control);
+        };
+        range('outlineWidth','描边粗细',4,.5,'px');
+        range('shadow','阴影强度',100,5,'%');
+    }
     function renderMain(s, p) {
         const root = rootSession(s);
         const dualRow=node('div','dual-row'); dualRow.append(node('span','','双字幕'),toggleControl('双字幕',root.dualEnabled,'同时显示主字幕和副字幕',v=>setDual(root,v)));p.append(dualRow);
@@ -2257,7 +2333,7 @@
         parent('内嵌字幕', 'embedded', current ? title(current) : '');
         parent('外挂字幕', 'external', ext?.name || '');
         parent('繁简转换', 'conversion', ({ original: '原始字幕', simplified: '简体', traditional: '繁体' })[prefs.conversion]);
-        p.append(node('div', 'sep'), button('字幕设置 ›', () => { menuPage = 'settings'; render(); }), button(root.dualEnabled ? (s.owner?'关闭副字幕':'关闭主字幕') : '关闭字幕', () => closeByUser(s), !s.selection));
+        p.append(node('div', 'sep'), button('字幕设置 ›', () => navigateSettings('settings')), button(root.dualEnabled ? (s.owner?'关闭副字幕':'关闭主字幕') : '关闭字幕', () => closeByUser(s), !s.selection));
     }
     function renderEmbedded(s, sub) {
         if (s.meta) {
@@ -2333,11 +2409,13 @@
         }
         else if (!sub.classList.contains('leaving'))
             hideSub(sub, open && !panel.hidden);
-        p.classList.toggle('settings-page', menuPage === 'settings');
+        p.classList.toggle('settings-page', menuPage === 'settings' || menuPage === 'advanced');
         p.dataset.page = menuPage;
         sub.dataset.page = menuPage;
         if (menuPage === 'settings')
             renderSettings(s, p);
+        else if (menuPage === 'advanced')
+            renderAdvanced(s,p);
         else
             renderMain(s, p);
         if (view)
@@ -2585,6 +2663,10 @@
             this.observer.observe(instanceRoot, { childList: true, subtree: true });
             this.listen(document, 'fullscreenchange', tick);
             this.listen(document, 'pointerdown', e => { if (open && host && !e.composedPath().includes(host))
+                setOpen(false); }, true);
+            // Page replacement can remove the focused control. Escape must
+            // still dismiss settings even when focus has returned to the page.
+            this.listen(document, 'keydown', e => { if (e.key === 'Escape' && open && !cloudOpen)
                 setOpen(false); }, true);
             this.listen(window, 'hashchange', tick);
             this.listen(window, 'resize', fitPanel);
