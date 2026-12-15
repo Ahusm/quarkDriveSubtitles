@@ -1,12 +1,15 @@
 // ==UserScript==
 // @name         夸克网盘网页字幕增强
 // @namespace    local.quark.drive.subtitles
-// @version      0.3.2
-// @description  原播放器内嵌 tx3g 字幕、外挂字幕、网盘字幕选择、同目录匹配、双字幕、高级样式及 SRT 导出
+// @version      0.4.0
+// @description  原播放器内嵌 tx3g 字幕、外挂字幕、网盘字幕选择、同目录匹配、双字幕、高级样式、SRT 导出及 ASS 原始特效
 // @match        https://pan.quark.cn/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_registerMenuCommand
+// @grant        unsafeWindow
 // @connect      quark.cn
+// @connect      cdnjs.cloudflare.com
+// @connect      cdn.jsdelivr.net
 // @require      https://cdn.jsdelivr.net/npm/opencc-js@1.4.2/dist/umd/full.js
 // @run-at       document-idle
 // ==/UserScript==
@@ -97,6 +100,7 @@
                     else if (!done)
                         opts.onProgress?.(r.loaded, r.total > 0 ? r.total : null); },
                     onload(r) {
+                        if (done) return;
                         try {
                             assert(!r.finalUrl || validHost(r.finalUrl), '响应跳转到非夸克域名');
                             if (expectedRange ? r.status !== 206 : r.status < 200 || r.status >= 300)
@@ -137,55 +141,62 @@
     // ---- 02. Persistent cache ----
     // Versioned disk cache: no playback URL, credentials or translated cues stored.
     const DISK_NAME = 'qds-embedded-cache-v1', DISK_LIMIT = 128 * MiB, DISK_TTL = 30 * 86400000;
-    let diskPromise = null, diskEpoch = 0;
-    function diskOpen() {
-        if (!diskPromise)
-            diskPromise = new Promise((resolve, reject) => {
+    let diskEpoch = 0;
+    // Storage infrastructure shared by subtitle data and renderer assets. A
+    // failed open is throttled, not memoized forever; late opens are closed.
+    function createIdbConnection(name, upgrade) {
+        let pending = null, retryAt = 0;
+        return function open() {
+            if (pending) return pending;
+            if (Date.now() < retryAt) return Promise.resolve(null);
+            pending = new Promise((resolve, reject) => {
                 let req, expired = false;
-                const timer = setTimeout(() => { expired = true; reject(Error('缓存数据库打开超时')); }, 1500);
-                try {
-                    req = indexedDB.open(DISK_NAME, 1);
+                const timer = setTimeout(() => fail(Error('缓存数据库打开超时')), 1500);
+                function fail(error) {
+                    clearTimeout(timer); expired = true; reject(error);
                 }
-                catch (e) {
+                try { req = indexedDB.open(name, 1); }
+                catch (e) { fail(e); return; }
+                req.onupgradeneeded = () => upgrade(req.result);
+                req.onsuccess = () => {
                     clearTimeout(timer);
-                    reject(e);
-                    return;
-                }
-                req.onupgradeneeded = () => { const db = req.result; db.createObjectStore('data'); db.createObjectStore('catalog', { keyPath: 'key' }); };
-                req.onsuccess = () => { clearTimeout(timer); const db = req.result; if (expired) {
-                    db.close();
-                    return;
-                } db.onversionchange = () => { db.close(); diskPromise = null; }; resolve(db); };
-                req.onerror = () => { clearTimeout(timer); reject(req.error); };
-                req.onblocked = () => { clearTimeout(timer); expired = true; reject(Error('缓存数据库被占用')); };
-            }).catch(() => null);
-        return diskPromise;
+                    const db = req.result;
+                    if (expired) { db.close(); return; }
+                    const reset = () => { db.close(); pending = null; };
+                    db.onversionchange = reset;
+                    db.onclose = reset;
+                    resolve(db);
+                };
+                req.onerror = () => fail(req.error || Error('缓存数据库不可用'));
+                req.onblocked = () => fail(Error('缓存数据库被占用'));
+            }).catch(() => { pending = null; retryAt = Date.now() + 5000; return null; });
+            return pending;
+        };
     }
     function idbReq(r) { return new Promise((resolve, reject) => { r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error); }); }
     function idbDone(tx) { return new Promise((resolve, reject) => { tx.oncomplete = resolve; tx.onabort = () => reject(tx.error || Error('缓存事务取消')); tx.onerror = () => reject(tx.error || Error('缓存事务失败')); }); }
-    // All read/write operations share one transaction so concurrent tabs cannot lose accounting.
-    async function diskRun(mode, fn) {
-        const db = await diskOpen();
-        if (!db)
-            return null;
-        let tx, done;
+    async function runIdbTransaction(open, stores, mode, fn) {
+        const db = await open();
+        if (!db) return null;
+        let tx;
         try {
-            tx = db.transaction(['data', 'catalog'], mode);
-            done = idbDone(tx);
-            done.catch(() => { });
-            const result = await fn(tx.objectStore('data'), tx.objectStore('catalog'));
+            tx = db.transaction(stores, mode);
+            const done = idbDone(tx);
+            done.catch(() => {});
+            const result = await fn(...stores.map(name => tx.objectStore(name)));
             await done;
             return result;
-        }
-        catch (e) {
-            try {
-                tx?.abort();
-            }
-            catch { }
-            ;
+        } catch {
+            try { tx?.abort(); } catch {}
             return null;
         }
     }
+    const openSubtitleDb = createIdbConnection(DISK_NAME, db => {
+        db.createObjectStore('data'); db.createObjectStore('catalog', {keyPath:'key'});
+    });
+    function diskOpen() { return openSubtitleDb(); }
+    // All read/write operations share one transaction so concurrent tabs cannot lose accounting.
+    function diskRun(mode, fn) { return runIdbTransaction(diskOpen, ['data','catalog'], mode, fn); }
     async function diskGet(key) {
         return diskRun('readwrite', async (data, cat) => {
             const meta = await idbReq(cat.get(key));
@@ -279,7 +290,24 @@
         }
     }
     function windowKey(asset, id, n) { return `${asset}:track:${id}:window:${n}`; }
-    function windowEntries(index, n, raw) { const entries = new Map(); for (const x of index) {
+    const timelineIndexes = new WeakMap();
+    function registerTimeline(index) {
+        const ends=new Float64Array(index.length);
+        let max=-Infinity;
+        for(let i=0;i<index.length;i++) ends[i]=max=Math.max(max,index[i].end);
+        timelineIndexes.set(index,ends);
+        return index;
+    }
+    function timelineWindow(index,begin,end) {
+        const ends=timelineIndexes.get(index);
+        if(!ends)return index.filter(x=>x.end>begin&&x.start<end);
+        let lo=0,hi=ends.length;
+        while(lo<hi){const mid=lo+Math.floor((hi-lo)/2);if(ends[mid]<=begin)lo=mid+1;else hi=mid;}
+        const out=[];
+        for(let i=lo;i<index.length&&index[i].start<end;i++)if(index[i].end>begin)out.push(index[i]);
+        return out;
+    }
+    function windowEntries(index, n, raw) { const entries = new Map(); for (const x of timelineWindow(index,n*WINDOW,(n+1)*WINDOW)) {
         if (x.end > n * WINDOW && x.start < (n + 1) * WINDOW) {
             const k = sampleKey(x);
             if (raw.has(k))
@@ -287,7 +315,7 @@
         }
     } return [...entries]; }
     function mergeWindow(index, n, raw, entries) { if (!Array.isArray(entries))
-        return; const allowed = new Set(index.filter(x => x.end > n * WINDOW && x.start < (n + 1) * WINDOW).map(sampleKey)); for (const e of entries)
+        return; const allowed = new Set(timelineWindow(index,n*WINDOW,(n+1)*WINDOW).map(sampleKey)); for (const e of entries)
         if (Array.isArray(e) && e.length === 2 && allowed.has(e[0]) && typeof e[1] === 'string' && !raw.has(e[0]))
             raw.set(e[0], e[1]); }
     // ---- 03. MP4 container and subtitle index ----
@@ -375,6 +403,7 @@
     function samples(v, t) {
         const s = t.stbl, sz = must(v, s, 'stsz'), sc = must(v, s, 'stsc'), ts = must(v, s, 'stts');
         const co = child(v, s, 'co64') || must(v, s, 'stco');
+        assert(sz.data+12<=sz.end,'stsz 表头不完整');
         const fixed = v.getUint32(sz.data + 4), n = v.getUint32(sz.data + 8);
         assert(n > 0 && n <= 200000, '样本数量超出测试限制');
         assert(fixed || sz.data + 12 + n * 4 <= sz.end, 'stsz 长度异常');
@@ -393,6 +422,7 @@
                 assert(idx < n, 'chunk 样本数量异常');
                 out[idx].offset = off;
                 off += out[idx++].size;
+                assert(Number.isSafeInteger(off),'字幕样本偏移超出安全范围');
             }
         }
         assert(idx === n, 'chunk 未覆盖所有样本');
@@ -404,6 +434,7 @@
                 assert(idx < n, 'stts 样本数量异常');
                 Object.assign(out[idx++], { pts: dts, dur });
                 dts += dur;
+                assert(Number.isSafeInteger(dts),'字幕时间轴超出安全范围');
             }
         }
         assert(idx === n, 'stts 未覆盖所有样本');
@@ -447,6 +478,7 @@
     function select(v, t, all, movieScale, begin, end) {
         const list = [];
         const ed = edits(v, t, movieScale);
+        assert(all.length*Math.max(1,ed.length)<=20000000,'字幕 edit list 复杂度超限');
         for (const s of all) {
             if (s.size <= 2 || s.dur === 0)
                 continue;
@@ -456,8 +488,10 @@
                 if (hi <= lo)
                     continue;
                 const start = e.at + lo - e.from, finish = e.at + hi - e.from;
-                if (finish > begin && start < end)
+                if (finish > begin && start < end) {
+                    assert(list.length<400000,'字幕时间索引超限');
                     list.push({ ...s, start, end: finish });
+                }
             }
         }
         return { list, ed };
@@ -646,7 +680,7 @@
         const value = await packMoov(buffer);
         return diskPut(key, value, (value instanceof ArrayBuffer ? value.byteLength : value.bytes.byteLength) + 256, epoch);
     }
-    function indexTrack(meta, t) { assert(t.codec === 'tx3g' && t.scale > 0, '暂不支持该内嵌编码'); return select(meta.v, t, samples(meta.v, t), meta.movieScale, 0, Infinity).list.sort((a, b) => a.start - b.start); }
+    function indexTrack(meta, t) { assert(t.codec === 'tx3g' && t.scale > 0, '暂不支持该内嵌编码'); return registerTimeline(select(meta.v, t, samples(meta.v, t), meta.movieScale, 0, Infinity).list.sort((a, b) => a.start - b.start)); }
     // ---- 04. Range extraction and scheduling ----
     // Do not start additional requests after a failed batch; wait for the outstanding
     // requests to settle before the caller can retry the same window.
@@ -670,7 +704,7 @@
     function priority(s, at) { return s.start <= at && s.end > at ? 0 : s.start > at ? 1 + s.start - at : 1e9 + at - s.end; }
     async function extract(source, index, begin, end, cache, onProgress = () => { }, options = {}) {
         const { at = begin, onBatch = () => { } } = options;
-        const list = index.filter(s => s.end > begin && s.start < end), missing = list.filter(s => !cache.has(sampleKey(s)));
+        const list = timelineWindow(index,begin,end), missing = list.filter(s => !cache.has(sampleKey(s)));
         const result = items => items.map(s => ({ start: s.start, end: s.end, text: cache.get(sampleKey(s)) })).filter(s => s.text?.trim());
         // The cached entries are available immediately. Keep edit-list duplicates
         // (same byte offset, different presentation time) in the rendered cues.
@@ -830,9 +864,19 @@
         }
     }
     function timestamp(s) { const m = s.trim().match(/^(?:(\d+):)?(\d{1,2}):(\d{2})(?:[.,](\d{1,3}))?$/); assert(m && +m[2] < 60 && +m[3] < 60, '时间格式无效'); return (+m[1] || 0) * 3600 + (+m[2]) * 60 + (+m[3]) + Number('0.' + (m[4] || '0')); }
+    function plainAssDialogue(text) {
+        let drawing=false, cursor=0, out='';
+        for(const match of text.matchAll(/\{[^}]*\}/g)){
+            if(!drawing)out+=text.slice(cursor,match.index);
+            drawing=assDrawingMode(match[0],drawing);
+            cursor=match.index+match[0].length;
+        }
+        if(!drawing)out+=text.slice(cursor);
+        return out.replace(/\\[Nn]/g,'\n').replace(/\\h/g,' ');
+    }
     function parseExternal(text, name) {
         text = text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
-        const out = [];
+        const out = [];let validDrawing=false;
         if (/\.(ass|ssa)$/i.test(name)) {
             let events = false, cols = [];
             for (const line of text.split('\n')) {
@@ -842,19 +886,20 @@
                 }
                 if (!events)
                     continue;
-                if (/^Format\s*:/i.test(line)) {
+                if (/^\s*Format\s*:/i.test(line)) {
                     cols = line.split(':').slice(1).join(':').split(',').map(x => x.trim().toLowerCase());
                     continue;
                 }
-                if (!/^Dialogue\s*:/i.test(line) || !cols.length)
+                if (!/^\s*Dialogue\s*:/i.test(line) || cols.at(-1)!=='text' || !cols.includes('start') || !cols.includes('end'))
                     continue;
                 const val = line.slice(line.indexOf(':') + 1).trimStart(), parts = val.split(',');
                 const values = parts.slice(0, cols.length - 1).concat(parts.slice(cols.length - 1).join(','));
                 const get = k => values[cols.indexOf(k)];
                 if (get('text') == null)
                     continue;
-                const start = timestamp(get('start')), end = timestamp(get('end'));
-                const body = get('text').replace(/\{[^}]*\}/g, '').replace(/\\[Nn]/g, '\n').replace(/\\h/g, ' ');
+                let start,end;try{start=timestamp(get('start'));end=timestamp(get('end'));}catch{continue;}
+                const raw=get('text'),body=plainAssDialogue(raw);
+                if(end>start&&/\\p\s*[1-9]/.test(raw))validDrawing=true;
                 if (end > start && body.trim())
                     out.push({ start, end, text: body });
             }
@@ -868,13 +913,13 @@
                 if (i < 0)
                     continue;
                 const [a, b] = lines[i].split('-->');
-                const start = timestamp(a), end = timestamp(b.trim().split(/\s+/)[0]);
+                let start,end;try{start=timestamp(a);end=timestamp(b.trim().split(/\s+/)[0]);}catch{continue;}
                 const body = lines.slice(i + 1).join('\n').replace(/\n+$/, '').replace(/<\/?(?:i|b|u|font|c|v|ruby|rt|lang)(?:[ .][^>]*)?>/gi, '');
                 if (end > start && body.trim())
                     out.push({ start, end, text: body });
             }
         }
-        assert(out.length, '未识别到有效字幕');
+        assert(out.length||validDrawing, '未识别到有效字幕');
         assert(out.length <= 50000, '字幕数量超限');
         return out.sort((a, b) => a.start - b.start);
     }
@@ -1001,6 +1046,94 @@
         }
     }
     const cueText = (text, mode) => convertChinese(text, mode).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    // ASS is a structured document, not plain text. Convert only visible dialogue
+    // spans; preserve every other byte (including line endings, tags and drawings).
+    function convertAssPlainText(text, mode) {
+        if (!/\p{Script=Han}/u.test(text)) return text;
+        let converter = chineseConverters.get(mode);
+        if (!converter) {
+            const lib = typeof OpenCC !== 'undefined' ? OpenCC : globalThis.OpenCC;
+            assert(typeof lib?.Converter === 'function', 'OpenCC.js 未加载');
+            converter = lib.Converter(mode === 'simplified' ? { from: 't', to: 'cn' } : { from: 'cn', to: 't' });
+            assert(typeof converter === 'function', 'OpenCC.js 转换器初始化失败');
+            chineseConverters.set(mode, converter);
+        }
+        return converter(text);
+    }
+    function assDrawingMode(block, drawing) {
+        let depth = 0;
+        for (let i = 0; i < block.length; i++) {
+            const ch = block[i];
+            if (ch === '(') depth++;
+            else if (ch === ')') depth = Math.max(0, depth - 1);
+            else if (ch === '\\' && depth === 0) {
+                const m = /^\\p\s*(-?\d+)/.exec(block.slice(i));
+                if (m) drawing = Number(m[1]) > 0;
+            }
+        }
+        return drawing;
+    }
+    function convertAssDialogue(text, mode, convert) {
+        let drawing = false, cursor = 0, out = '';
+        const tokens = /\\[Nnh{}]|\{[^}]*\}|\{[^}]*$/g;
+        for (const m of text.matchAll(tokens)) {
+            const span = text.slice(cursor, m.index);
+            out += (drawing ? span : convert(span, mode)) + m[0];
+            if (m[0][0] === '{') drawing = assDrawingMode(m[0], drawing);
+            cursor = m.index + m[0].length;
+        }
+        const tail = text.slice(cursor);
+        return out + (drawing ? tail : convert(tail, mode));
+    }
+    function convertAssDocument(text, mode = 'original', convert = convertAssPlainText) {
+        if (mode === 'original' || !conversionModes.includes(mode)) return text;
+        let events = false, fields = 0;
+        return text.split(/(\r\n|\n|\r)/).map((line, i) => {
+            if (i % 2) return line;
+            const section = /^\s*\[([^\]]+)\]/.exec(line);
+            if (section) { events = section[1].trim().toLowerCase() === 'events'; fields = 0; return line; }
+            if (!events) return line;
+            const format = /^\s*Format\s*:\s*(.*)$/i.exec(line);
+            if (format) {
+                const cols = format[1].split(',').map(x => x.trim().toLowerCase());
+                // ASS/SSA require Text to be the final field; do not guess on malformed formats.
+                fields = cols.length >= 2 && cols.at(-1) === 'text' && cols.includes('start') && cols.includes('end') ? cols.length : 0;
+                return line;
+            }
+            const head = /^\s*Dialogue\s*:/i.exec(line);
+            if (!head || !fields) return line;
+            let end = head[0].length - 1;
+            for (let n = 1; n < fields; n++) {
+                end = line.indexOf(',', end + 1);
+                if (end < 0) return line;
+            }
+            return line.slice(0, end + 1) + convertAssDialogue(line.slice(end + 1), mode, convert);
+        }).join('');
+    }
+    // Global ASS font scaling is a document transform, never a Canvas zoom.
+    // Scale style Fontsize and absolute \fs tags (including inside \t). Relative
+    // \fs+/- tags, reset tags, \fscx/y, positions, drawings and timings are untouched.
+    const normalizeAssScale = value => Number.isFinite(value) ? Math.round(Math.max(50,Math.min(200,value))/5)*5 : 100;
+    function scaleAssDocument(text, value=100) {
+        const factor=normalizeAssScale(value)/100;
+        if(factor===1)return text;
+        const scaled=n=>Number.isFinite(+n)&&+n>0?String(+(+n*factor).toFixed(4)):n;
+        let section='',fontIndex=-1,fieldCount=0;
+        return text.split(/(\r\n|\n|\r)/).map((line,i)=>{
+            if(i%2)return line;
+            const head=/^\s*\[([^\]]+)\]/.exec(line);
+            if(head){section=head[1].trim().toLowerCase();fontIndex=['v4+ styles','v4 styles','v4++ styles'].includes(section)?2:-1;fieldCount=section==='events'?10:0;return line;}
+            const styles=['v4+ styles','v4 styles','v4++ styles'].includes(section);
+            if(!styles&&section!=='events')return line;
+            const format=/^\s*Format\s*:\s*(.*)$/i.exec(line);
+            if(format){const cols=format[1].split(',').map(x=>x.trim().toLowerCase());if(styles)fontIndex=cols.indexOf('fontsize');else fieldCount=cols.at(-1)==='text'&&cols.includes('start')&&cols.includes('end')?cols.length:0;return line;}
+            if(styles&&fontIndex>=0){const m=/^\s*Style\s*:/i.exec(line);if(!m)return line;const parts=line.slice(m[0].length).split(',');if(fontIndex>=parts.length)return line;parts[fontIndex]=parts[fontIndex].replace(/^(\s*)(\d+(?:\.\d*)?|\.\d+)(\s*)$/,(all,a,n,b)=>a+scaled(n)+b);return m[0]+parts.join(',');}
+            if(section!=='events'||!fieldCount)return line;
+            const dialogue=/^\s*Dialogue\s*:/i.exec(line);if(!dialogue)return line;
+            let end=dialogue[0].length-1;for(let n=1;n<fieldCount;n++){end=line.indexOf(',',end+1);if(end<0)return line;}
+            return line.slice(0,end+1)+line.slice(end+1).replace(/\{[^}]*\}/g,block=>block.replace(/\\fs(\s*)(\d+(?:\.\d*)?|\.\d+)/g,(all,space,n)=>'\\fs'+space+scaled(n)));
+        }).join('');
+    }
     // ---- 08. Per-video choice persistence ----
     // Per-video choices are separate from the media cache and subtitle styling.
     const PREF_KEY = 'qds-subtitle-choice-v1', PREF_LIMIT = 500;
@@ -1073,7 +1206,7 @@
         serif: ['衬线', '"Times New Roman", SimSun, serif'],
         mono: ['等宽', 'Consolas, monospace']
     });
-    const defaults = Object.freeze({ color: '#ffffff', x: 50, y: 100, size: 'normal', opacity: 50, conversion: 'original', autoMatch: true, secondaryX: 50, secondaryY: 8, secondarySync: false, secondaryGap: 1, font: 'default', bold: false, outlineWidth: 0, outlineColor: '#000000', shadow: 0 });
+    const defaults = Object.freeze({ color: '#ffffff', x: 50, y: 100, size: 'normal', opacity: 50, conversion: 'original', autoMatch: true, secondaryX: 50, secondaryY: 8, secondarySync: false, secondaryGap: 1, font: 'default', bold: false, outlineWidth: 0, outlineColor: '#000000', shadow: 0, assEffects: false, assFontScale: 100 });
     const clampPercent = v => Math.max(0, Math.min(100, v));
     const sizeFactors = Object.freeze({small:.75, normal:1, large:1.3, huge:1.6});
     const validColor = x => typeof x === 'string' && /^#[0-9a-f]{6}$/i.test(x);
@@ -1085,7 +1218,8 @@
         if (!Number.isFinite(x.y) && ['top','middle','bottom'].includes(x.position)) out.y={top:8,middle:50,bottom:100}[x.position];
         if (Object.hasOwn(sizeFactors,x.size)) out.size=x.size;
         if (conversionModes.includes(x.conversion)) out.conversion=x.conversion;
-        for (const key of ['autoMatch','secondarySync','bold']) if (typeof x[key]==='boolean') out[key]=x[key];
+        for (const key of ['autoMatch','secondarySync','bold','assEffects']) if (typeof x[key]==='boolean') out[key]=x[key];
+        out.assFontScale=normalizeAssScale(x.assFontScale);
         if (Number.isFinite(x.secondaryGap)) out.secondaryGap=Math.max(0,Math.min(10,x.secondaryGap));
         if (typeof x.font==='string' && Object.hasOwn(FONT_OPTIONS,x.font)) out.font=x.font;
         if (Number.isFinite(x.outlineWidth)) out.outlineWidth=Math.round(Math.max(0,Math.min(4,x.outlineWidth))*2)/2;
@@ -1119,7 +1253,7 @@
     }
     // Node test harness imports the exact shipped implementation, not a copy.
     if (typeof module === 'object' && module.exports) {
-        module.exports = { exportRanges, collectSrt, srtTime, srtBlock, exportFilename, normalizeStyle, readStyle, captionShadow, captionCss, measureFont, directorySubtitles, listSubtitleFolder, autoMatches, automaticAllowed, readChoices, saveChoice, matchPreference, trackIdentity, validChoice, diskOpen, diskGet, diskPut, diskDrop, diskStats, diskClear, assetKey, windowKey, windowEntries, mergeWindow, convertChinese, cueText, trackDescription, request, readRange, readMoov, parseMetadata, compactMoov, packMoov, unpackMoov, storeMoov, indexTrack, extract, decode, decodeFile, parseExternal, pool, ranges, matching, listFolder, cloudFile };
+        module.exports = { registerTimeline, timelineWindow, scaleAssDocument, normalizeAssScale, convertAssDocument, exportRanges, collectSrt, srtTime, srtBlock, exportFilename, normalizeStyle, readStyle, captionShadow, captionCss, measureFont, directorySubtitles, listSubtitleFolder, autoMatches, automaticAllowed, readChoices, saveChoice, matchPreference, trackIdentity, validChoice, diskOpen, diskGet, diskPut, diskDrop, diskStats, diskClear, assetKey, windowKey, windowEntries, mergeWindow, convertChinese, cueText, trackDescription, request, readRange, readMoov, parseMetadata, compactMoov, packMoov, unpackMoov, storeMoov, indexTrack, extract, decode, decodeFile, parseExternal, pool, ranges, matching, listFolder, cloudFile };
         return;
     }
     // ---- 09. Browser controller and lifecycle ----
@@ -1290,8 +1424,8 @@
     function ensure(s) { assert(active(s), '播放源已变化'); }
     function status(s, msg) { if (active(s)) {
         s.status = msg;
-        if (menuPage !== 'settings' || cloudOpen)
-            render();
+        if (host && selectedSlot(session) === s) host.shadowRoot.querySelector('.trigger').title = msg;
+        if (!isSettingsPage() || cloudOpen) render();
     } }
     // One progress owner per operation; stale callbacks cannot replace a newer operation.
     // ---- 10. Operation progress ----
@@ -1333,8 +1467,287 @@
             item.title = task.label + (known ? ` ${pct}%` : '') + (retry ? ` · ${retry.message}，重试 ${retry.attempt}/${retry.max}` : '');
         }
     }
+    // ---- Optional ASS/SSA original renderer ----
+    // Keep the plain TextTrack alive as a fallback; never change raw bytes or
+    // shared cache, and never let an asynchronous renderer outlive its slot.
+    const ASS_CDN='https://cdnjs.cloudflare.com/ajax/libs/libass-wasm/4.1.0/js/';
+    const ASS_FONT='https://cdn.jsdelivr.net/gh/notofonts/noto-cjk@Sans2.004/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf';
+    let assAssetsPromise=null, assAssetsAbort=null, assAssetStage='等待加载';
+    // Fixed resource URLs only; never include media URLs, subtitle text or credentials.
+    function assResourceName(url){return url.split('/').pop();}
+    function assAssetStageSet(stage){assAssetStage=stage;updateAssStatus();}
+    function assResourceCheck(bytes,url,limit){
+        assert(bytes.byteLength>0&&bytes.byteLength<=limit,'资源为空或超过大小限制');
+        if(url.endsWith('.wasm'))assert(bytes.length>=8&&bytes[0]===0&&bytes[1]===97&&bytes[2]===115&&bytes[3]===109,'不是有效的 WASM 文件');
+        else if(url.endsWith('.otf'))assert(bytes.length>=4&&((bytes[0]===79&&bytes[1]===84&&bytes[2]===84&&bytes[3]===79)||(bytes[0]===0&&bytes[1]===1&&bytes[2]===0&&bytes[3]===0)),'不是有效的 OpenType 字体');
+        else assert(!/^\s*</.test(new TextDecoder().decode(bytes.subarray(0,128))),'CDN 返回了网页而非脚本');
+        return new Blob([bytes]);
+    }
+    const ASS_SCRIPT=ASS_CDN+'subtitles-octopus.js';
+    const ASS_FILES=new Map([[ASS_CDN+'subtitles-octopus-worker.js',8*MiB],[ASS_CDN+'subtitles-octopus-worker.wasm',16*MiB],[ASS_FONT,24*MiB],[ASS_SCRIPT,8*MiB]]);
+    const ASS_CACHE_DB='qds-ass-assets-v1', ASS_CACHE_TTL=90*86400000;
+    let assDbPromise=null,assCacheEpoch=0,assCacheHits=0,assCacheMisses=0;
+    // Lazy connection creation keeps resource-only test environments independent.
+    function assDbOpen(){
+        if(!assDbPromise) assDbPromise=createIdbConnection(ASS_CACHE_DB,db=>db.createObjectStore('assets',{keyPath:'url'}));
+        return assDbPromise();
+    }
+    function assDbRun(mode,fn){return runIdbTransaction(assDbOpen,['assets'],mode,fn);}
+    function assCacheRecordValid(x){return !!(x&&ASS_FILES.has(x.url)&&x.blob instanceof Blob&&x.blob.size>0&&x.blob.size<=ASS_FILES.get(x.url)&&Number.isFinite(x.at)&&Date.now()-x.at>=0&&Date.now()-x.at<ASS_CACHE_TTL&&typeof x.hash==='string'&&/^[a-f0-9]{64}$/.test(x.hash));}
+    async function assDigest(blob){return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',await blob.arrayBuffer())),b=>b.toString(16).padStart(2,'0')).join('');}
+    async function assCacheRead(url,limit){
+        const epoch=assCacheEpoch,x=await assDbRun('readonly',store=>idbReq(store.get(url)));
+        if(!x||epoch!==assCacheEpoch)return null;
+        try{assert(assCacheRecordValid(x),'缓存已过期');assert(await assDigest(x.blob)===x.hash,'缓存校验失败');assResourceCheck(new Uint8Array(await x.blob.arrayBuffer()),url,limit);return epoch===assCacheEpoch?x.blob:null;}
+        catch{return null;} // Invalid records are replaced by a successful download, not used.
+    }
+    async function assCacheWrite(url,blob,epoch){
+        try{const hash=await assDigest(blob);if(epoch!==assCacheEpoch)return false;
+            return !!await assDbRun('readwrite',async store=>{if(epoch!==assCacheEpoch)return false;for(const x of await idbReq(store.getAll()))if(!assCacheRecordValid(x))store.delete(x.url);if(epoch!==assCacheEpoch)return false;await idbReq(store.put({url,blob,hash,at:Date.now()}));return true;});
+        }catch{return false;}
+    }
+    async function assCachedAsset(url,limit,signal){
+        assert(ASS_FILES.get(url)===limit,'未知引擎资源');const epoch=assCacheEpoch;
+        const cached=await assCacheRead(url,limit);if(signal.aborted)throw cancelled();
+        if(cached){assCacheHits++;return cached;}
+        assCacheMisses++;const blob=await fetchAssAsset(url,limit,signal);if(signal.aborted)throw cancelled();await assCacheWrite(url,blob,epoch);return blob;
+    }
+    async function assCacheStats(){return assDbRun('readwrite',async store=>{let bytes=0,count=0;for(const x of await idbReq(store.getAll())){if(!assCacheRecordValid(x)){store.delete(x.url);continue;}bytes+=x.blob.size;count++;}return {bytes,count};});}
+    async function assCacheClear(){assCacheEpoch++;return !!await assDbRun('readwrite',async store=>{await idbReq(store.clear());return true;});}
+    function assScriptLoad(url,signal,timeout=12000){return new Promise((resolve,reject)=>{
+        if(signal.aborted)return reject(cancelled());const script=document.createElement('script');script.src=url;script.referrerPolicy='no-referrer';if(!url.startsWith('blob:'))script.crossOrigin='anonymous';
+        let timer,done=false;const finish=err=>{if(done)return;done=true;clearTimeout(timer);signal.removeEventListener('abort',abort);script.onload=script.onerror=null;script.remove();err?reject(err):resolve();};
+        const abort=()=>finish(cancelled());signal.addEventListener('abort',abort,{once:true});timer=setTimeout(()=>finish(Error('ASS 主线程脚本加载超时')),timeout);
+        script.onload=()=>finish();script.onerror=()=>finish(Error('ASS 主线程脚本加载失败'));(document.head||document.documentElement).append(script);
+    });}
+    function fetchAssViaGM(url,limit,signal){
+        return new Promise((resolve,reject)=>{
+            if(signal.aborted)return reject(cancelled());
+            let req,done=false;
+            const settle=(err,value)=>{if(done)return;done=true;signal.removeEventListener('abort',abort);err?reject(err):resolve(value);};
+            const abort=()=>{settle(cancelled());req?.abort();};
+            signal.addEventListener('abort',abort,{once:true});
+            try{req=GM_xmlhttpRequest({method:'GET',url,anonymous:true,responseType:'arraybuffer',timeout:30000,
+                onprogress:r=>{if(r.loaded>limit){settle(Error('资源超过大小限制'));req?.abort();}},
+                onload:r=>{try{assert(r.status>=200&&r.status<300,`HTTP ${r.status}`);const actual=new URL(r.finalUrl||url);assert(actual.protocol==='https:'&&actual.host===new URL(url).host,'资源重定向至非预期域名');settle(null,assResourceCheck(new Uint8Array(r.response),url,limit));}catch(e){settle(e);}},
+                onerror:()=>settle(Error('扩展网络请求失败')),ontimeout:()=>settle(Error('扩展请求超时')),onabort:()=>settle(cancelled())});}
+            catch(e){settle(e);}
+        });
+    }
+    async function fetchAssAsset(url,limit,signal) {
+        // The userscript manager's anonymous request is a fallback for normal
+        // browser CORS/network failures. Do not use the Quark media transport.
+        let first;
+        try{
+            const response=await fetch(url,{credentials:'omit',referrerPolicy:'no-referrer',signal});
+            assert(response.ok,`HTTP ${response.status}`);
+            if(response.url){const actual=new URL(response.url);assert(actual.protocol==='https:'&&actual.host===new URL(url).host,'资源重定向至非预期域名');}
+            const reader=response.body?.getReader();
+            if(!reader)return assResourceCheck(new Uint8Array(await response.arrayBuffer()),url,limit);
+            const parts=[];let length=0;
+            try{for(;;){const {done,value}=await reader.read();if(done)break;length+=value.byteLength;assert(length<=limit,'资源超过大小限制');parts.push(value);}}
+            finally{try{await reader.cancel();}catch{}reader.releaseLock();}
+            return assResourceCheck(new Uint8Array(await new Blob(parts).arrayBuffer()),url,limit);
+        }catch(e){first=e;}
+        if(signal.aborted)throw Error(assResourceName(url)+'：下载超时或取消');
+        try{return await fetchAssViaGM(url,limit,signal);}
+        catch(e){throw Error(assResourceName(url)+'：网页请求 '+(first?.message||first)+'；扩展请求 '+(e?.message||e));}
+    }
+    function loadAssAssets() {
+        if(assAssetsPromise)return assAssetsPromise;
+        const ac=new AbortController();assAssetsAbort=ac;
+        const pending=(async()=>{
+            assert(typeof WebAssembly==='object'&&typeof Worker==='function','浏览器不支持 ASS 渲染引擎');
+            const timer=setTimeout(()=>ac.abort(),75000),urls=[];
+            assCacheHits=0;assCacheMisses=0;
+            try{
+                assAssetStageSet('读取引擎缓存 / 下载 Worker、WASM、字体');
+                const [worker,wasm,font]=await Promise.all([
+                    assCachedAsset(ASS_CDN+'subtitles-octopus-worker.js',8*MiB,ac.signal),
+                    assCachedAsset(ASS_CDN+'subtitles-octopus-worker.wasm',16*MiB,ac.signal),
+                    assCachedAsset(ASS_FONT,24*MiB,ac.signal)
+                ]);
+                const wasmUrl=URL.createObjectURL(wasm.slice(0,wasm.size,'application/wasm'));urls.push(wasmUrl);
+                const fontUrl=URL.createObjectURL(font);urls.push(fontUrl);
+                const prefix=`var Module={locateFile:function(p){return /\\.wasm(?:$|\\?)/.test(p)?${JSON.stringify(wasmUrl)}:${JSON.stringify(ASS_CDN)}+p;}};\n`;
+                const workerUrl=URL.createObjectURL(new Blob([prefix,worker],{type:'text/javascript'}));urls.push(workerUrl);
+                assAssetStageSet('加载主线程脚本');
+                const page=typeof unsafeWindow!=='undefined'?unsafeWindow:window;
+                // Cache the pinned main script too, if the page permits blob script URLs.
+                // Retain the beta.2-tested CDN script path as a CSP/compatibility fallback.
+                try{
+                    const main=await assCachedAsset(ASS_SCRIPT,8*MiB,ac.signal);
+                    const mainUrl=URL.createObjectURL(main.slice(0,main.size,'text/javascript'));urls.push(mainUrl);
+                    await assScriptLoad(mainUrl,ac.signal,5000);
+                    assert(typeof page.SubtitlesOctopus==='function','主线程脚本未初始化');
+                }catch(e){if(ac.signal.aborted)throw e;await assScriptLoad(ASS_SCRIPT,ac.signal);}
+                assert(typeof page.SubtitlesOctopus==='function','ASS 引擎未正确初始化');
+                assAssetStageSet(`资源已就绪 · 持久化命中 ${assCacheHits}/${assCacheHits+assCacheMisses}`);
+                return {Octopus:page.SubtitlesOctopus,workerUrl,fontUrl,urls};
+            }catch(e){for(const url of urls)URL.revokeObjectURL(url);throw e;}
+            finally{clearTimeout(timer);ac.abort();}
+        })().catch(e=>{if(assAssetsPromise===pending)assAssetsPromise=null;throw e;}).finally(()=>{if(assAssetsAbort===ac)assAssetsAbort=null;});
+        assAssetsPromise=pending;return pending;
+    }
+    function releaseAssAssets(){const pending=assAssetsPromise;assAssetsPromise=null;assAssetsAbort?.abort();assAssetsAbort=null;pending?.then(x=>{for(const url of x.urls)URL.revokeObjectURL(url);},()=>{});}
+    function assBlockReason(s){
+        if(!s||!active(s))return '无活动视频';
+        if(!prefs.assEffects)return '特效开关已关闭';
+        if(!s.assText||!s.track)return '未选择 ASS / SSA 字幕';
+        if(document.fullscreenElement===s.video)return '视频元素原生全屏：已回退文本';
+        if(document.pictureInPictureElement===s.video)return '画中画：已回退文本';
+        return '';
+    }
+    function assEligible(s){return !!(s&&!assBlockReason(s));}
+    function assState(s){
+        const why=assBlockReason(s);
+        if(why)return {short:why,detail:why};
+        if(s.assFailure)return {short:'特效加载失败 · 已回退',detail:s.assFailure};
+        if(s.assRender?.ready)return {short:'特效引擎已就绪',detail:'Worker 已报告就绪；繁简模式：'+s.assRender.mode+'；字号：'+s.assRender.scale+'%；是否实际显示特效需观察视频画面。'};
+        return {short:'特效加载中…',detail:s.assRender?.stage||assAssetStage};
+    }
+    function updateAssSettingsAvailability(){
+        if(!host||!session)return;
+        const slot=selectedSlot(session),slots=session.dualEnabled?[session,session.secondary]:[session];
+        const ready=slots.filter(x=>x.assRender?.ready),hasNative=slots.some(x=>x.track&&!x.assRender?.ready);
+        const nativeDisabled=ready.length>0&&!hasNative;
+        const linked=session.dualEnabled&&prefs.secondarySync&&session.track&&session.secondary.track;
+        const eligible=slots.some(x=>assEligible(x));
+        for(const row of host.shadowRoot.querySelectorAll('[data-ass-control]')){
+            const kind=row.dataset.assControl;
+            const disabled=kind==='native'?nativeDisabled:kind==='position'?!!slot.assRender?.ready&&!linked:kind==='scale'?!eligible:false;
+            row.dataset.unavailable=String(disabled);
+            row.title=kind==='native'?(nativeDisabled?'ASS 原始特效使用文件自身的样式':ready.length?'仅影响普通文本字幕':''):kind==='position'&&disabled?'ASS 原始特效使用文件自身的位置':kind==='scale'?'调整所有 ASS 特效字幕的原始字号比例，不改变普通字幕；松开滑块后生效':'';
+            if(row.matches('button,input,select'))row.disabled=disabled;
+            for(const el of row.querySelectorAll('input,select,button'))el.disabled=disabled;
+            if(kind==='scale')row.hidden=!eligible;
+        }
+    }
+    function updateAssStatus(){
+        if(!host||!session)return;
+        for(const e of host.shadowRoot.querySelectorAll('[data-ass-status]')){
+            const slot=e.dataset.assStatus==='secondary'?session.secondary:e.dataset.assStatus==='primary'?session:selectedSlot(session);
+            const x=assState(slot);e.textContent=x.short;e.title=x.detail;
+        }
+        updateAssSettingsAvailability();
+    }
+    function showAssDiagnostic(){
+        const s=session,slots=s?.dualEnabled?[s,s.secondary]:[s];
+        const text=['ASS 特效诊断 · v0.4.0',...slots.flatMap(slot=>{const x=assState(slot);return [(slot?.owner?'副字幕：':'主字幕：')+x.short,x.detail];}),'资源阶段：'+assAssetStage,'引擎缓存命中：'+assCacheHits+'/'+(assCacheHits+assCacheMisses),'双字幕：'+(s?.dualEnabled?'开启':'关闭'),'同步分区：'+(prefs.secondarySync?'开启':'关闭'),'繁简转换：'+prefs.conversion].join('\n');
+        log(text);window.prompt('请复制诊断内容（不包含字幕正文或视频地址）',text);
+    }
+    function disposeAss(s,restore=true){
+        const a=s?.assRender;if(!a)return;
+        s.assRender=null;a.dead=true;clearTimeout(a.timeout);cancelAnimationFrame(a.frame);a.observer?.disconnect();for(const release of a.listeners||[])release();
+        try{a.engine?.dispose();}catch(e){log('ASS dispose',e.message);}
+        a.layer?.remove();
+        if(restore&&s.track===a.track&&active(s))a.track.mode='showing';
+        if(active(rootSession(s)))layoutLinked(s);
+        updateAssStatus();
+    }
+    function assGeometry(v){
+        const r=v.getBoundingClientRect(),css=getComputedStyle(v),vw=v.videoWidth,vh=v.videoHeight;
+        let w=r.width,h=r.height;
+        if(vw&&vh&&css.objectFit!=='fill'){
+            const scale=css.objectFit==='cover'?Math.max(w/vw,h/vh):css.objectFit==='none'?1:Math.min(w/vw,h/vh,css.objectFit==='scale-down'?1:Infinity);
+            w=vw*scale;h=vh*scale;
+        }
+        const position=css.objectPosition.split(/\s+/);
+        const axis=(p,free)=>p?.endsWith('%')?free*parseFloat(p)/100:p?.endsWith('px')?parseFloat(p):p==='left'||p==='top'?0:p==='right'||p==='bottom'?free:free/2;
+        const left=r.left+axis(position[0],r.width-w),top=r.top+axis(position[1],r.height-h);
+        return {left,top,width:Math.max(1,Math.round(w)),height:Math.max(1,Math.round(h)),clip:r};
+    }
+    function assContainer(v){const fs=document.fullscreenElement;return fs&&fs!==v&&fs.contains(v)?fs:(v.closest('.video-js')||v.parentElement);}
+    function syncAssGeometry(s,a,force=false){
+        const v=s.video,container=assContainer(v);
+        if(!container||container===v){disposeAss(s);return false;}
+        if(a.layer.parentElement!==container){container.append(a.layer);a.box='';force=true;}
+        const full=assGeometry(v),band=assLinkedBands(rootSession(s))?.[s.owner?'secondary':'primary'];
+        let g=full;
+        if(band){
+            const areaH=full.height*(band.end-band.start)/100;
+            const scale=Math.max(.001,Math.min(1,areaH/full.height));
+            const width=Math.max(1,Math.floor(full.width*scale)),height=Math.max(1,Math.floor(full.height*scale));
+            g={left:full.left+(full.width-width)*prefs.x/100,top:full.top+full.height*band.start/100+(areaH-height)/2,width,height};
+        }
+        const op=a.layer.offsetParent,origin=op?.getBoundingClientRect()||container.getBoundingClientRect();
+        const sx=op?.offsetWidth?origin.width/op.offsetWidth:1,sy=op?.offsetHeight?origin.height/op.offsetHeight:1;
+        const dx=sx>0?sx:1,dy=sy>0?sy:1;
+        const left=(g.left-origin.left)/dx+(op?.scrollLeft||0)-(op?.clientLeft||0),top=(g.top-origin.top)/dy+(op?.scrollTop||0)-(op?.clientTop||0);
+        const clip=full.clip,clipPath=`inset(${Math.max(0,clip.top-g.top)/dy}px ${Math.max(0,g.left+g.width-clip.right)/dx}px ${Math.max(0,g.top+g.height-clip.bottom)/dy}px ${Math.max(0,clip.left-g.left)/dx}px)`;
+        const boxKey=[left,top,g.width/dx,g.height/dy,clipPath].join(':');
+        if(boxKey!==a.box){Object.assign(a.layer.style,{left:left+'px',top:top+'px',width:g.width/dx+'px',height:g.height/dy+'px',clipPath});a.box=boxKey;}
+        // Preserve the authored aspect ratio; cap pixel workload in fullscreen.
+        const scale=Math.min(1,1080/full.height,1920/full.width),w=Math.max(1,Math.round(full.width*scale)),h=Math.max(1,Math.round(full.height*scale));
+        const key=w+':'+h;
+        if(key!==a.size){a.engine.resize(w,h,0,0);Object.assign(a.canvas.style,{width:'100%',height:'100%',left:'0',top:'0'});a.size=key;force=true;}
+        a.geometryAt=performance.now();
+        return force;
+    }
+    function syncAssFrame(s,a,force=false){
+        if(a.dead||s.assRender!==a)return;
+        if(!assEligible(s)){disposeAss(s);return;}
+        if(!a.ready)return;
+        const v=s.video;
+        if(force||!Number.isFinite(a.geometryAt)||performance.now()-a.geometryAt>=250){
+            force=syncAssGeometry(s,a,force)||force;
+            if(a.dead)return;
+        }
+        const clock=v.currentTime-s.offset,t=Math.max(0,Number.isFinite(clock)?clock:0),rate=v.playbackRate||1;
+        const paused=!!(v.paused||v.seeking||v.ended||a.buffering||v.readyState<2||clock<0);
+        if(a.rate!==rate){a.engine.setRate?.(rate);a.rate=rate;force=true;}
+        if(a.paused!==paused){a.engine.setIsPaused?.(paused,t);a.paused=paused;force=true;}
+        if(force||a.time!==t){a.engine.setCurrentTime(t);a.time=t;}
+        a.layer.style.visibility=clock<0?'hidden':'visible';
+    }
+    function bindAssClock(s,a,failed){
+        a.listeners=[];
+        const bind=(target,type,fn)=>{target.addEventListener(type,fn);a.listeners.push(()=>target.removeEventListener(type,fn));};
+        const sync=event=>{try{if(event.type==='waiting'||event.type==='stalled'&&s.video.readyState<3)a.buffering=true;else if(['playing','play','seeked','canplay'].includes(event.type))a.buffering=false;syncAssFrame(s,a,true);}catch(e){failed(e);}};
+        for(const type of ['play','playing','pause','waiting','stalled','canplay','seeking','seeked','ratechange','timeupdate','loadedmetadata','resize','ended'])bind(s.video,type,sync);
+        for(const type of ['enterpictureinpicture','leavepictureinpicture'])bind(s.video,type,()=>reconcileAss(s));
+        bind(document,'fullscreenchange',sync);bind(document,'visibilitychange',sync);bind(window,'resize',sync);
+        if(typeof ResizeObserver==='function'){a.observer=new ResizeObserver(()=>{try{syncAssFrame(s,a,true);}catch(e){failed(e);}});a.observer.observe(s.video);}
+    }
+    function reconcileAss(s){
+        const root=rootSession(s);if(!root)return;
+        reconcileAssSlot(root);
+        if(root.dualEnabled)reconcileAssSlot(root.secondary);
+        else disposeAss(root.secondary);
+    }
+    function reconcileAssSlot(s){
+        if(!assEligible(s)){disposeAss(s);updateAssStatus();return;}
+        const mode=prefs.conversion,scale=prefs.assFontScale;
+        if(s.assConversionMode!==mode||s.assFontScale!==scale){disposeAss(s);s.assFailure=null;s.assConversionMode=mode;s.assFontScale=scale;}
+        if(s.assFailure||s.assRender)return;
+        const a={track:s.track,mode,scale,dead:false,ready:false,frame:0,time:-1,size:''};s.assRender=a;
+        const valid=()=>s.assRender===a&&!a.dead&&s.track===a.track&&prefs.conversion===a.mode&&prefs.assFontScale===a.scale&&assEligible(s);
+        const failed=err=>{
+            if(!valid())return;
+            s.assFailure=(a.stage||assAssetStage)+'：'+String(err?.message||err?.type||err||'ASS 引擎初始化失败');disposeAss(s);log('ASS 原始特效回退：',s.assFailure);updateAssStatus();
+            if(open&&menuPage==='external')render();
+        };
+        a.timeout=setTimeout(()=>failed(Error('ASS 渲染初始化超时')),90000);updateAssStatus();
+        loadAssAssets().then(({Octopus,workerUrl,fontUrl})=>{
+            if(!valid())return;
+            a.stage='处理 ASS 字幕正文';updateAssStatus();
+            const content=scaleAssDocument(convertAssDocument(s.assText,a.mode),a.scale);
+            if(!valid())return;
+            a.stage='创建 Worker / 初始化 libass';updateAssStatus();
+            const layer=document.createElement('div'),canvas=document.createElement('canvas');
+            const initial=assGeometry(s.video),initialScale=Math.min(1,1080/initial.height,1920/initial.width);canvas.width=Math.max(1,Math.round(initial.width*initialScale));canvas.height=Math.max(1,Math.round(initial.height*initialScale));
+            layer.className='qds-ass-overlay';layer.dataset.slot=s.owner?'secondary':'primary';layer.style.cssText='position:absolute;pointer-events:none;z-index:2;overflow:hidden;visibility:hidden;';
+            canvas.style.cssText='position:absolute;inset:0;width:100%;height:100%;pointer-events:none;';layer.append(canvas);a.layer=layer;a.canvas=canvas;
+            const container=assContainer(s.video);assert(container,'播放器容器不可用');container.append(layer);
+            a.engine=new Octopus({canvas,subContent:content,workerUrl,fallbackFont:fontUrl,fonts:[],renderMode:'wasm-blend',targetFps:24,libassMemoryLimit:64,libassGlyphLimit:32,maxRenderHeight:1080,
+                onReady:()=>queueMicrotask(()=>{if(!valid())return;try{a.ready=true;syncAssFrame(s,a,true);if(!valid())return;clearTimeout(a.timeout);a.track.mode='hidden';a.stage='渲染中';bindAssClock(s,a,failed);layoutLinked(s);updateAssStatus();
+                    let last=0;const frame=now=>{if(!valid())return;try{if(now-last>=40){syncAssFrame(s,a);last=now;}if(valid())a.frame=requestAnimationFrame(frame);}catch(e){failed(e);}};a.frame=requestAnimationFrame(frame);
+                    if(open&&menuPage==='external')render();}catch(e){failed(e);}}),onError:err=>queueMicrotask(()=>failed(err))});
+        }).catch(failed);
+    }
     // ---- 11. Subtitle selection and rendering ----
     function stopSelection(s) {
+        disposeAss(s,false);s.assText=null;s.assFailure=null;s.assConversionMode=null;s.assFontScale=null;
         s.intent++;
         s.job?.abort();
         s.windowAbort?.abort();
@@ -1352,7 +1765,7 @@
         clearTrack(s);
         showProgress(s);
     }
-    function clearTrack(s) { const root=rootSession(s); if (s.track) {
+    function clearTrack(s) { disposeAss(s,false);const root=rootSession(s); if (s.track) {
         if (s.cueLayoutListener) s.track.removeEventListener('cuechange', s.cueLayoutListener);
         s.cueLayoutListener = null;
         s.track.mode = 'hidden';
@@ -1394,7 +1807,8 @@
         s.cueKeys = new Set();
         track.mode = 'showing';
         applyStyle(s, false);
-        render();
+        if (!isSettingsPage() || menuPage==='export' || cloudOpen) render();
+        else updateAssStatus();
         return s.job;
     }
     function append(s, cues) { const t = s.track; if (!t)
@@ -1416,10 +1830,10 @@
         cue.text = cueText(raw, prefs.conversion);
         positionCue(cue, s.video, s);
     } }
-    function refreshCues(s) { if (!s.track)
+    function refreshCues(s) { if(s.assRender?.ready){try{syncAssFrame(s,s.assRender,true);}catch(e){disposeAss(s);s.assFailure=e.message;}} if (!s.track)
         return; s.track.mode = 'hidden'; for (const c of Array.from(s.track.cues || []))
         s.track.removeCue(c); s.cueKeys.clear(); s.cueOriginal?.clear(); s.ready.clear(); s.failedWindows?.clear(); s.track.mode = 'showing'; if (s.externalCues) {
-        append(s, s.externalCues);
+        append(s, s.externalCues);if(s.assRender?.ready)s.track.mode='hidden';
     }
     else if (s.task) {
         s.queued = true;
@@ -1436,6 +1850,7 @@
             return s.meta;
         if (!s.metaPromise) {
             s.metaError = null;
+            const cacheEpoch = diskEpoch;
             s.metaPromise = (async () => {
                 status(s, '正在读取内嵌字幕索引…');
                 const token = progressStart(s, 'metadata', '正在定位字幕索引…');
@@ -1453,9 +1868,8 @@
                         s.mediaVersion = version;
                         source.version = version;
                     }
-                    if (key && s.diskEpoch === diskEpoch)
-                        s.diskAsset = key;
-                    if (s.diskAsset) {
+                    if (key) s.diskAsset = key;
+                    if (s.diskAsset && cacheEpoch === diskEpoch) {
                         const cacheKey = s.diskAsset + ':moov', hit = await diskGet(cacheKey);
                         ensure(s);
                         if (hit !== null) {
@@ -1466,11 +1880,11 @@
                                 s.meta = compact.byteLength < buffer.byteLength ? parseMetadata(new DataView(compact)) : parsed;
                                 s.diskHit = true;
                                 if (compact.byteLength < buffer.byteLength || (hit instanceof ArrayBuffer && typeof CompressionStream === 'function' && typeof DecompressionStream === 'function' && compact.byteLength >= 1024))
-                                    void storeMoov(cacheKey, compact, s.diskEpoch);
+                                    void storeMoov(cacheKey, compact, cacheEpoch);
                             }
                             catch (e) {
                                 ensure(s);
-                                if (s.diskEpoch === diskEpoch)
+                                if (cacheEpoch === diskEpoch)
                                     await diskDrop(cacheKey);
                             }
                         }
@@ -1483,10 +1897,11 @@
                         const compact = compactMoov(parsed);
                         s.meta = parseMetadata(new DataView(compact));
                         if (s.diskAsset)
-                            void storeMoov(s.diskAsset + ':moov', compact, s.diskEpoch);
+                            void storeMoov(s.diskAsset + ':moov', compact, cacheEpoch);
                     }
                     ensure(s);
                     status(s, s.meta.tracks.length ? `检测到 ${s.meta.tracks.length} 条内嵌字幕${s.diskHit ? '（缓存）' : ''}` : '未找到内嵌字幕');
+                    if (menuPage === 'export') render();
                     return s.meta;
                 }
                 finally {
@@ -1495,6 +1910,7 @@
             })().catch(e => { s.metaPromise = null; if (active(s)) {
                 s.metaError = e.message;
                 status(s, `内嵌字幕检测失败：${e.message}（可手动重试）`);
+                if(menuPage==='export')render();
             } throw e; });
         }
         return s.metaPromise;
@@ -1503,7 +1919,7 @@
         return; if (manual) {
         s.localImport?.abort();
         cancelAuto(s);
-    } const intent = ++s.intent; try {
+    } let intent = ++s.intent; try {
         const m = await metadata(s);
         ensure(s);
         if (intent !== s.intent)
@@ -1512,7 +1928,7 @@
         assert(t && t.codec === 'tx3g', '此字幕格式暂不支持');
         if (!s.indexes.has(id))
             s.indexes.set(id, indexTrack(m, t));
-        activate(s, `embedded:${id}`, title(t), t.language);
+        try{activate(s, `embedded:${id}`, title(t), t.language);}finally{intent=s.intent;}
         s.embeddedId = id;
         if (manual)
             remember(s, { kind: 'embedded', track: trackIdentity(t) });
@@ -1525,7 +1941,7 @@
     async function loadWindow(s, force = false) {
         if (!active(s) || !s.selection?.startsWith('embedded:') || !s.job)
             return;
-        const job = s.job;
+        const job = s.job, cacheEpoch = diskEpoch;
         const idx = s.indexes.get(s.embeddedId);
         if (!idx)
             return;
@@ -1561,14 +1977,16 @@
                 failedWindow = n;
                 if (ac.signal.aborted)
                     throw cancelled();
-                const diskKey = s.diskAsset && s.diskEpoch === diskEpoch ? windowKey(s.diskAsset, id, n) : null;
+                const diskKey = s.diskAsset && cacheEpoch === diskEpoch ? windowKey(s.diskAsset, id, n) : null;
                 let before = 0;
                 if (diskKey) {
                     const saved = await diskGet(diskKey);
                     if (!active(s) || s.job !== job || ac.signal.aborted)
                         return;
-                    mergeWindow(idx, n, cache, saved);
-                    before = windowEntries(idx, n, cache).length;
+                    const persisted = new Map();
+                    mergeWindow(idx, n, persisted, saved);
+                    before = persisted.size;
+                    for (const [k,v] of persisted) if (!cache.has(k)) cache.set(k,v);
                 }
                 try {
                     await extract({ url: s.url, signal: ac.signal, version: s.mediaVersion, onRetry: (id, event) => progressRetry(s, 'selection', token, id, event) }, idx, n * WINDOW, (n + 1) * WINDOW, cache, (done, total) => { if (!active(s) || s.job !== job || ac.signal.aborted || !total)
@@ -1577,10 +1995,10 @@
                             append(s, batch); } });
                 }
                 finally {
-                    if (diskKey && s.diskEpoch === diskEpoch) {
+                    if (diskKey && cacheEpoch === diskEpoch) {
                         const entries = windowEntries(idx, n, cache);
                         if (entries.length > before)
-                            void diskPut(diskKey, entries, new TextEncoder().encode(JSON.stringify(entries)).length + 256, s.diskEpoch);
+                            void diskPut(diskKey, entries, new TextEncoder().encode(JSON.stringify(entries)).length + 256, cacheEpoch);
                     }
                 }
                 if (!active(s) || s.job !== job || ac.signal.aborted)
@@ -1633,6 +2051,7 @@
         const root=rootSession(s);
         if(!active(root)||root.exportJob)return;
         const ac=new AbortController(), job={ac,label:'正在读取字幕索引…',percent:0,conversion:root.exportConversion||'original'};
+        const cacheEpoch=diskEpoch;
         root.exportJob=job;root.exportResult='';exportStatus(root);
         const valid=()=>active(root)&&root.exportJob===job&&!ac.signal.aborted;
         const check=()=>assert(valid(),'导出已取消或播放源已变化');
@@ -1647,11 +2066,11 @@
             let lastPercent=-1, retrying=new Map();
             const show=(done,total)=>{if(!valid())return;const pct=total?Math.min(99,Math.floor(done/total*100)):0;
                 if(pct!==lastPercent||retrying.size){lastPercent=pct;job.percent=pct;job.label=retrying.size?`导出重试中 · ${pct}%`:`正在导出 · ${pct}%`;exportStatus(root);}};
-            const key=n=>root.diskAsset&&root.diskEpoch===diskEpoch?windowKey(root.diskAsset,id,n):null;
+            const key=n=>root.diskAsset&&cacheEpoch===diskEpoch?windowKey(root.diskAsset,id,n):null;
             const result=await collectSrt({url:root.url,signal:ac.signal,version:root.mediaVersion,onRetry:(rid,event)=>{if(event)retrying.set(rid,event);else retrying.delete(rid);lastPercent=-1;show(job.done||0,job.total||1);}},root.indexes.get(id),{
                 playbackCache:root.raw.get(id),valid,conversion:job.conversion,
                 getWindow:async n=>{const k=key(n);return k?diskGet(k):null;},
-                putWindow:async(n,entries)=>{const k=key(n);if(k&&valid())await diskPut(k,entries,new TextEncoder().encode(JSON.stringify(entries)).length+256,root.diskEpoch);},
+                putWindow:async(n,entries)=>{const k=key(n);if(k&&valid())await diskPut(k,entries,new TextEncoder().encode(JSON.stringify(entries)).length+256,cacheEpoch);},
                 onProgress:(done,total)=>{job.done=done;job.total=total;show(done,total);}
             });
             check();
@@ -1679,11 +2098,11 @@
         void loadWindow(s, true); }
     // ---- 13. External subtitles and cloud browsing ----
     async function external(s, name, bytes, key, job = null, manual = true) { if (!active(s) || (job && job !== s.job))
-        return; assert(bytes.length <= MAX_SUB, '字幕文件超过 8 MiB'); const cues = parseExternal(decodeFile(bytes, s.encoding), name); if (job) {
+        return; assert(bytes.length <= MAX_SUB, '字幕文件超过 8 MiB'); const text=decodeFile(bytes,s.encoding);const cues = parseExternal(text, name); if (job) {
         if (job !== s.job)
             return;
         clearTrack(s);
-    } activate(s, key, name, 'und'); s.externalCues = cues; append(s, cues); if (manual)
+    } activate(s, key, name, 'und'); s.externalCues = cues; append(s, cues); if(/\.(ass|ssa)$/i.test(name)){s.assText=text;reconcileAss(s);} if (manual)
         remember(s, key.startsWith('cloud:') ? { kind: 'cloud', fid: key.slice(6), name } : { kind: 'local' }); status(s, `${name} · ${cues.length} 条`); }
     async function readLocalFile(file, signal, onProgress) {
         return new Promise((resolve, reject) => {
@@ -1748,7 +2167,7 @@
                     intent = s.intent;
                 }
                 catch (e) {
-                    if (valid())
+                    if (active(s) && s.localImport===ac && !ac.signal.aborted)
                         status(s, e.message);
                 }
             }
@@ -1858,12 +2277,17 @@
     } }
     // Independent subtitle channel; media identity, metadata, raw samples and imported
     // bytes are shared. Jobs, cue objects, timing and failure state are not shared.
+    function initializeSlotState(slot,status='') {
+        Object.assign(slot,{progress:new Map(),ready:new Set(),failedWindows:new Map(),offset:0,
+            encoding:'auto',intent:0,selection:null,status,autoCancelled:false});
+    }
+    function disposeSlot(slot) {
+        slot.localImport?.abort();cancelAuto(slot);stopSelection(slot);
+    }
     class SecondarySlot {
         constructor(owner) {
             this.owner = owner;
-            this.progress = new Map(); this.ready = new Set(); this.failedWindows = new Map();
-            this.offset = 0; this.encoding = 'auto'; this.intent = 0; this.selection = null;
-            this.status = ''; this.autoCancelled = false;
+            initializeSlotState(this);
         }
         get video(){return this.owner.video;} get url(){return this.owner.url;} get fid(){return this.owner.fid;}
         get life(){return this.owner.life;} get awaitingSource(){return this.owner.awaitingSource;}
@@ -1871,11 +2295,11 @@
         get indexes(){return this.owner.indexes;} get raw(){return this.owner.raw;}
         get own(){return this.owner.own;} get local(){return this.owner.local;} get cloud(){return this.owner.cloud;}
         get localCount(){return this.owner.localCount;} set localCount(v){this.owner.localCount=v;}
-        get diskAsset(){return this.owner.diskAsset;} get diskEpoch(){return this.owner.diskEpoch;}
+        get diskAsset(){return this.owner.diskAsset;}
         get mediaVersion(){return this.owner.mediaVersion;}
         get directoryCandidates(){return this.owner.directoryCandidates;} get directoryPromise(){return this.owner.directoryPromise;}
         get directoryError(){return this.owner.directoryError;} get autoCandidates(){return this.owner.autoCandidates;}
-        dispose(){this.localImport?.abort();cancelAuto(this);stopSelection(this);}
+        dispose(){disposeSlot(this);}
     }
     function setDual(s, enabled, persist = true) {
         const root = rootSession(s);
@@ -1901,7 +2325,6 @@
             this.url = url;
             this.fid = fid;
             this.awaitingSource = awaitingSource;
-            this.diskEpoch = diskEpoch;
             this.life = new AbortController();
             this.events = [];
             this.meta = null;
@@ -1913,14 +2336,7 @@
             this.localCount = 0;
             this.previous = new Map();
             this.own = ownedTracks(video);
-            this.progress = new Map();
-            this.ready = new Set();
-            this.failedWindows = new Map();
-            this.offset = 0;
-            this.encoding = 'auto';
-            this.intent = 0;
-            this.selection = null;
-            this.status = awaitingSource ? '等待视频播放源切换' : '点击检测内嵌字幕或加载外挂字幕';
+            initializeSlotState(this,awaitingSource ? '等待视频播放源切换' : '点击检测内嵌字幕或加载外挂字幕');
             this.files = [];
             this.matches = [];
             this.autoCandidates = [];
@@ -1947,11 +2363,9 @@
         dispose() {
             this.life.abort();
             this.exportJob?.ac.abort();
-            this.localImport?.abort();
-            cancelAuto(this);
             this.browseJob?.abort();
             this.secondary.dispose();
-            stopSelection(this);
+            disposeSlot(this);
             this.video.removeAttribute('data-qds-styled');
             for (const [type, fn] of this.events)
                 this.video.removeEventListener(type, fn);
@@ -1963,6 +2377,7 @@
         // Close the old dialog before assigning a new session. Stale callbacks must
         // see a detached session even if the same video node is being reused.
         closeDialog();
+        fileTarget=null;
         session = null;
         old?.dispose();
         if (!v) {
@@ -1982,22 +2397,30 @@
     try { prefs = readStyle(localStorage); }
     catch { prefs = {...defaults}; }
     let measureContext;
+    const cueMetrics = new WeakMap();
+    function measureCue(c, v) {
+        const vw=v.clientWidth||1,vh=v.clientHeight||1,ratio=v.videoWidth&&v.videoHeight?v.videoWidth/v.videoHeight:vw/vh;
+        const w=Math.max(1,Math.min(vw,vh*ratio)),h=Math.max(1,Math.min(vh,vw/ratio));
+        const font=Math.max(12,h*.05)*sizeFactors[prefs.size];
+        const key=[w,h,measureFont(prefs,h),prefs.outlineWidth,prefs.shadow,c.text].join('\u0000');
+        const cached=cueMetrics.get(c);
+        if(cached?.key===key)return cached;
+        let widths;
+        try{
+            measureContext??=document.createElement('canvas').getContext('2d');
+            if(measureContext){measureContext.font=measureFont(prefs,h);widths=c.text.split(/\r?\n/).map(line=>measureContext.measureText(line).width);}
+        }catch{}
+        widths??=c.text.split(/\r?\n/).map(line=>Array.from(line).length*font);
+        const result={key,w,h,font,widths};cueMetrics.set(c,result);return result;
+    }
     function cueHorizontal(c, v, x) {
         // Use the available horizontal travel rather than placing a zero-width cue at an edge.
         // Native WebVTT still controls final wrapping and collision avoidance.
         let half = 5;
         if (v && v.clientWidth && v.clientHeight && x !== 50) {
-            const ratio = v.videoWidth && v.videoHeight ? v.videoWidth / v.videoHeight : v.clientWidth / v.clientHeight;
-            const w = Math.min(v.clientWidth, v.clientHeight * ratio), h = Math.min(v.clientHeight, v.clientWidth / ratio);
-            try {
-                measureContext ??= document.createElement('canvas').getContext('2d');
-                if (measureContext) {
-                    measureContext.font = measureFont(prefs,h);
-                    const width = Math.max(...c.text.split(/\r?\n/).map(line => measureContext.measureText(line).width));
-                    half = Math.min(50, Math.max(5, (width+2*prefs.outlineWidth+(prefs.shadow>0?8:0)) / w * 50 + 3));
-                }
-            }
-            catch { }
+            const {w,widths}=measureCue(c,v);
+            const width=widths.reduce((max,n)=>Math.max(max,n),0);
+            half=Math.min(50,Math.max(5,(width+2*prefs.outlineWidth+(prefs.shadow>0?8:0))/w*50+3));
         }
         return half + (100 - 2 * half) * x / 100;
     }
@@ -2020,24 +2443,11 @@
     // In linked mode the two tracks share a vertical boundary: primary cues end
     // above it and secondary cues start below it. Only the viewport clamp needs
     // a conservative estimate of the block heights; the gap itself is explicit.
-    function cueBlockHeight(c, v) {
-        const ratio = v.videoWidth && v.videoHeight ? v.videoWidth / v.videoHeight : (v.clientWidth || 1) / (v.clientHeight || 1);
-        const w = Math.max(1, Math.min(v.clientWidth || 1, (v.clientHeight || 1) * ratio));
-        const h = Math.max(1, Math.min(v.clientHeight || 1, (v.clientWidth || 1) / ratio));
-        const factor = sizeFactors[prefs.size];
-        const font = Math.max(12, h * .05) * factor;
-        let rows = 0;
-        try {
-            measureContext ??= document.createElement('canvas').getContext('2d');
-            if (measureContext) measureContext.font = measureFont(prefs,h);
-        } catch {}
-        // Account for WebVTT's centered cue box and multiline/wrapped text.
-        const available = Math.max(font, w * Math.min(.9, 2 * Math.min(c.position,100-c.position) / 100));
-        for (const line of c.text.split(/\r?\n/)) {
-            const width = measureContext ? measureContext.measureText(line).width : Array.from(line).length * font;
-            rows += Math.max(1, Math.ceil(width / available));
-        }
-        return Math.min(95, Math.max(1, (rows * font * 1.35 + 2*prefs.outlineWidth + (prefs.shadow>0?6:0)) / h * 100));
+    function cueBlockHeight(c,v) {
+        const {w,h,font,widths}=measureCue(c,v);
+        const available=Math.max(font,w*Math.min(.9,2*Math.min(c.position,100-c.position)/100));
+        const rows=widths.reduce((sum,width)=>sum+Math.max(1,Math.ceil(width/available)),0);
+        return Math.min(95,Math.max(1,(rows*font*1.35+2*prefs.outlineWidth+(prefs.shadow>0?6:0))/h*100));
     }
     function currentCues(slot) {
         if (!slot?.track) return [];
@@ -2048,8 +2458,30 @@
         const at = slot.video.currentTime;
         return Array.from(slot.track.cues || []).filter(c => c.startTime <= at && at < c.endTime);
     }
+    // ASS can contain arbitrary coordinates, motion and full-frame drawings.
+    // A linked pair therefore gets non-overlapping regions, with aspect-preserving
+    // ASS scaling. Never rewrite \pos, \move, \clip or vector drawing coordinates.
+    function assLinkedBands(root) {
+        if(!root?.dualEnabled||!prefs.secondarySync||!root.track||!root.secondary.track)return null;
+        const mainAss=!!root.assRender?.ready,subAss=!!root.secondary.assRender?.ready;
+        if(!mainAss&&!subAss)return null;
+        const gap=prefs.secondaryGap,cap=98-gap;
+        const natural=(slot,isAss)=>isAss?(mainAss&&subAss?44:68):Math.max(8,currentCues(slot).reduce((sum,c)=>sum+cueBlockHeight(c,root.video),0));
+        let a=natural(root,mainAss),b=natural(root.secondary,subAss);
+        // Preserve ordinary text's needed region first; leave a usable region
+        // for ASS even when very long native lines occupy most of the screen.
+        if(mainAss!==subAss){if(mainAss){b=Math.min(b,cap-12);a=Math.min(a,cap-b);}else{a=Math.min(a,cap-12);b=Math.min(b,cap-a);}}
+        else if(a+b>cap){const k=cap/(a+b);a*=k;b*=k;}
+        const height=a+b+gap;
+        const start=Math.max(1,Math.min(99-height,prefs.y===100?99-height:prefs.y-a/2));
+        return {primary:{start,end:start+a},secondary:{start:start+a+gap,end:start+height}};
+    }
+    function invalidateAssGeometry(root) {
+        for(const slot of [root,root?.secondary])if(slot?.assRender?.ready)slot.assRender.geometryAt=-Infinity;
+    }
     function layoutLinked(s) {
         const root = rootSession(s);
+        invalidateAssGeometry(root);
         if (!root?.dualEnabled || !prefs.secondarySync || !root.track || !root.secondary.track) return;
         const main = currentCues(root), sub = currentCues(root.secondary);
         const v = root.video, gap = prefs.secondaryGap;
@@ -2060,6 +2492,24 @@
             for(const c of all) if(c.position!==x)c.position=x;
         }
         const a = main.map(c=>cueBlockHeight(c,v)), b = sub.map(c=>cueBlockHeight(c,v));
+        const bands=assLinkedBands(root);
+        if(bands){
+            // Native tracks use the region adjacent to the inter-track gap.
+            // ASS overlays are positioned independently in syncAssFrame.
+            const placeNative=(slot,cues,heights,band,bottom)=>{
+                if(slot.assRender?.ready)return;
+                const h=heights.reduce((x,y)=>x+y,0);
+                let y=bottom?Math.max(band.start,band.end-h):band.start;
+                for(let i=0;i<cues.length;i++){
+                    const c=cues[i],line=Math.max(0,Math.min(99,y));
+                    if(c.snapToLines)c.snapToLines=false;if(c.lineAlign!=='start')c.lineAlign='start';if(c.line!==line)c.line=line;
+                    y+=heights[i];
+                }
+            };
+            placeNative(root,main,a,bands.primary,true);
+            placeNative(root.secondary,sub,b,bands.secondary,false);
+            return;
+        }
         const ah = a.reduce((x,y)=>x+y,0), bh = b.reduce((x,y)=>x+y,0);
         const lo = Math.min(98, ah + 1), hi = Math.max(1, 99 - bh - gap);
         // Primary's chosen y is the group anchor. At the bottom move the group
@@ -2090,7 +2540,7 @@
     } if (s.track || s.secondary?.track)
         s.video.setAttribute('data-qds-styled', '');
     else
-        s.video.removeAttribute('data-qds-styled'); style.textContent = `video[data-qds-styled]::cue {${captionCss(prefs)}}`; for (const slot of [s,s.secondary].filter(Boolean)) for (const c of Array.from(slot.track?.cues || [])) positionCue(c,s.video,slot); layoutLinked(s); }
+        s.video.removeAttribute('data-qds-styled'); {const css=`video[data-qds-styled]::cue {${captionCss(prefs)}}`;if(style.textContent!==css)style.textContent=css;} for (const slot of [s,s.secondary].filter(Boolean)) for (const c of Array.from(slot.track?.cues || [])) positionCue(c,s.video,slot); layoutLinked(s);reconcileAss(s);invalidateAssGeometry(s); }
     function button(text, fn, selected = false) { const b = document.createElement('button'); b.type = 'button'; b.className = 'item'; b.textContent = text; b.setAttribute('aria-checked', String(selected)); b.addEventListener('click', fn); return b; }
     function node(tag, cls, text) { const n = document.createElement(tag); if (cls)
         n.className = cls; if (text != null)
@@ -2260,6 +2710,9 @@
     .settings{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:50px;padding:7px 10px}
     .settings select,.settings input[type=number]{background:#1e1e1e;color:#fff;border:1px solid #555;border-radius:6px;padding:6px;max-width:150px}
     .settings input[type=range]{width:112px;accent-color:#0d53ff}
+    [data-ass-control][data-unavailable=true]{opacity:.45}
+    [data-ass-control][data-unavailable=true] :disabled{cursor:default}
+    .settings[hidden]{display:none}
     .position-value{min-width:40px;text-align:right;font-variant-numeric:tabular-nums;color:#aaa}
     .settings input[type=color]{width:34px;height:28px;background:none;border:0}
     .seg{display:flex;background:#222;border-radius:7px;padding:2px}
@@ -2361,7 +2814,8 @@
                 files.append(node('div', 'head', '同名字幕'));
                 s.matches.forEach(row);
             }
-            const rest = s.files.filter(f => !s.matches.some(x => x.fid === f.fid));
+            const matchIds=new Set(s.matches.map(x=>x.fid));
+            const rest = s.files.filter(f => !matchIds.has(f.fid));
             if (rest.length) {
                 files.append(node('div', 'head', '目录与字幕文件'));
                 rest.forEach(row);
@@ -2390,7 +2844,7 @@
         reset.onclick = () => { const root=rootSession(s); prefs = { ...defaults }; for(const slot of [root,root.secondary]) { const changed=slot.offset!==0;slot.offset=0;if(changed)refreshCues(slot);else updateConversion(slot); } applyStyle(root); render(); };
         header.append(back, reset);
         p.append(header);
-        const row = (label, control) => { const r = node('div', 'settings'); r.append(node('span', '', label), control); p.append(r); };
+        const row = (label, control, kind) => { const r = node('div', 'settings'); if(kind)r.dataset.assControl=kind; r.append(node('span', '', label), control); p.append(r); };
         const select = (opts, value, change) => { const x = node('select'); for (const [val, label] of opts) {
             const o = node('option', '', label);
             o.value = val;
@@ -2401,10 +2855,10 @@
         color.value = prefs.color;
         color.setAttribute('aria-label', '字幕颜色');
         color.oninput = () => { prefs.color = color.value; applyStyle(s); };
-        row('字幕颜色', color);
-        const positionSlider = (key, label) => { const control = node('div', 'shift position-control'), slider = node('input'), pct = node('span', 'position-value', prefs[key] + '%'); slider.type = 'range'; slider.min = 0; slider.max = 100; slider.step = 1; slider.value = prefs[key]; slider.setAttribute('aria-label', label); slider.oninput = () => { prefs[key] = clampPercent(+slider.value); pct.textContent = prefs[key] + '%'; applyStyle(s); }; control.append(slider, pct); row(label, control); };
+        row('字幕颜色', color,'native');
+        const positionSlider = (key, label) => { const control = node('div', 'shift position-control'), slider = node('input'), pct = node('span', 'position-value', prefs[key] + '%'); slider.type = 'range'; slider.min = 0; slider.max = 100; slider.step = 1; slider.value = prefs[key]; slider.setAttribute('aria-label', label); slider.oninput = () => { prefs[key] = clampPercent(+slider.value); pct.textContent = prefs[key] + '%'; applyStyle(s); }; control.append(slider, pct); row(label, control,'position'); };
         if (s.owner) {
-            row('同步主字幕设置', toggleControl('同步主字幕设置', prefs.secondarySync, '副字幕跟随主字幕位置，始终排列在主字幕下方；时间偏移仍独立', next => {
+            row('同步主字幕设置', toggleControl('同步主字幕设置', prefs.secondarySync, '副字幕跟随主字幕位置；ASS 原始特效采用上下分区，时间偏移仍独立', next => {
                 prefs.secondarySync = next; applyStyle(s); render();
             }));
         }
@@ -2426,9 +2880,14 @@
                 x.setAttribute('aria-pressed', String(x === b)); };
             seg.append(b);
         }
-        row('字幕大小', seg);
+        row('字幕大小', seg,'native');
+        const scaleControl=node('div','shift position-control'),scaleSlider=node('input'),scaleValue=node('span','position-value',prefs.assFontScale+'%');
+        scaleSlider.type='range';scaleSlider.min=50;scaleSlider.max=200;scaleSlider.step=5;scaleSlider.value=prefs.assFontScale;scaleSlider.setAttribute('aria-label','ASS 字号缩放');
+        scaleSlider.oninput=()=>{scaleValue.textContent=scaleSlider.value+'%';};
+        scaleSlider.onchange=()=>{prefs.assFontScale=normalizeAssScale(+scaleSlider.value);scaleValue.textContent=prefs.assFontScale+'%';applyStyle(s);};
+        scaleControl.append(scaleSlider,scaleValue);row('ASS 字号缩放',scaleControl,'scale');
         const advanced = button('高级样式 ›', () => navigateSettings('advanced'));
-        p.append(advanced);
+        advanced.dataset.assControl='native';p.append(advanced);
         const opacity = node('div', 'shift'), slider = node('input'), pct = node('span', '', prefs.opacity + '%');
         slider.type = 'range';
         slider.min = 0;
@@ -2437,7 +2896,7 @@
         slider.setAttribute('aria-label', '背景透明度');
         slider.oninput = () => { prefs.opacity = +slider.value; pct.textContent = prefs.opacity + '%'; applyStyle(s); };
         opacity.append(slider, pct);
-        row('背景透明度', opacity);
+        row('背景透明度', opacity,'native');
         const shift = node('div', 'shift'), minus = node('button', '', '−'), plus = node('button', '', '+'), input = node('input');
         input.type = 'number';
         input.step = '.1';
@@ -2465,30 +2924,48 @@
         const autoMode = toggleControl('自动匹配外挂字幕', prefs.autoMatch, '打开视频时查找同目录字幕，仅唯一匹配时自动加载', next => { prefs.autoMatch = next; if (!next)
             cancelAuto(rootSession(s)); applyStyle(s); });
         row('自动匹配外挂字幕', autoMode);
-        const cacheRow = node('div', 'settings cache-row'), cacheControls = node('div', 'cache-controls'), cacheSize = node('span', 'cache-size', '读取中…'), clearCache = node('button', 'cache-clear', '清空');
-        clearCache.type = 'button';
-        clearCache.setAttribute('aria-label', '清空字幕缓存');
-        cacheSize.setAttribute('aria-live', 'polite');
-        cacheControls.append(cacheSize, clearCache);
-        cacheRow.append(node('span', '', '字幕缓存'), cacheControls);
-        p.append(cacheRow);
-        const formatCache = bytes => bytes === 0 ? '0 B' : bytes < 1024 ? `${bytes} B` : bytes < MiB ? `${(bytes / 1024).toFixed(1)} KiB` : `${(bytes / MiB).toFixed(1)} MiB`;
-        const showCache = async () => { const x = await diskStats(); if (!cacheSize.isConnected)
-            return; cacheSize.textContent = x ? formatCache(x.bytes) : '不可用'; cacheSize.title = x ? `已用 ${formatCache(x.bytes)} / ${DISK_LIMIT / MiB} MiB · ${x.assets} 个媒体版本` : '本地字幕缓存不可用'; };
-        void showCache();
-        clearCache.onclick = async () => { if (!confirm('清空本地内嵌字幕缓存？当前已显示字幕不受影响。'))
-            return; clearCache.disabled = true; const ok = await diskClear(); if (ok && session)
-            session.diskAsset = null; clearCache.disabled = false; await showCache(); if (!ok) {
-            cacheSize.textContent = '清理失败';
-            cacheSize.title = '清理本地字幕缓存失败';
-        } };
+        row('ASS 原始特效',toggleControl('ASS 原始特效',prefs.assEffects,'主副字幕均支持原始特效与繁简转换；同步模式按上下区域等比缩放，关闭同步保留原始位置。首次开启后加载引擎与 CJK 字体，后续优先使用持久化缓存。',next=>{prefs.assEffects=next;const root=rootSession(s);root.assFailure=null;root.secondary.assFailure=null;applyStyle(s);render();}));
+        if(prefs.assEffects){const diagnostic=button('',showAssDiagnostic);diagnostic.dataset.assStatus='true';diagnostic.setAttribute('aria-label','ASS 特效诊断');p.append(diagnostic);}
+        appendCacheRow(p,{
+            label:'字幕缓存',read:diskStats,clear:diskClear,
+            prompt:'清空本地内嵌字幕缓存？当前已显示字幕不受影响。',
+            detail:x=>`已用 ${formatCacheSize(x.bytes)} / ${DISK_LIMIT / MiB} MiB · ${x.assets} 个媒体版本`,
+            unavailable:'本地字幕缓存不可用'
+        });
+        appendCacheRow(p,{
+            label:'ASS 引擎缓存',read:assCacheStats,clear:assCacheClear,
+            prompt:'清空 ASS 引擎及字体缓存？当前渲染不受影响，下次刷新后重新下载。',
+            detail:x=>`${x.count}/4 个资源 · 90 天有效 · 与字幕缓存独立`,
+            unavailable:'引擎缓存不可用，将使用网络加载'
+        });
+    }
+    const formatCacheSize=bytes=>bytes===0?'0 B':bytes<1024?`${bytes} B`:bytes<MiB?`${(bytes/1024).toFixed(1)} KiB`:`${(bytes/MiB).toFixed(1)} MiB`;
+    function appendCacheRow(parent,{label,read,clear,prompt,detail,unavailable}) {
+        const row=node('div','settings cache-row'),controls=node('div','cache-controls'),size=node('span','cache-size','读取中…'),button=node('button','cache-clear','清空');
+        button.type='button';button.setAttribute('aria-label','清空'+label);size.setAttribute('aria-live','polite');
+        controls.append(size,button);row.append(node('span','',label),controls);parent.append(row);
+        let sequence=0;
+        const refresh=async()=>{
+            const generation=++sequence,x=await read();
+            if(!size.isConnected||sequence!==generation)return;
+            size.textContent=x?formatCacheSize(x.bytes):'不可用';size.title=x?detail(x):unavailable;
+        };
+        void refresh();
+        button.onclick=async()=>{
+            if(!confirm(prompt))return;
+            button.disabled=true;sequence++;
+            let ok=false;
+            try{ok=await clear();await refresh();}
+            finally{button.disabled=false;}
+            if(!ok&&size.isConnected){size.textContent='清理失败';size.title='清理'+label+'失败';}
+        };
     }
     function renderAdvanced(s,p) {
         const header=node('div','setting-head'), back=node('button','','‹ 高级样式'), reset=node('button','','恢复默认样式 ↻');
         back.onclick=()=>navigateSettings('settings');
         reset.onclick=()=>{for(const key of ['font','bold','outlineWidth','outlineColor','shadow']) prefs[key]=defaults[key];applyStyle(s);render();};
-        header.append(back,reset);p.append(header);
-        const row=(label,control)=>{const r=node('div','settings');r.append(node('span','',label),control);p.append(r);};
+        reset.dataset.assControl='native';header.append(back,reset);p.append(header);
+        const row=(label,control)=>{const r=node('div','settings');r.dataset.assControl='native';r.append(node('span','',label),control);p.append(r);};
         const font=node('select');font.setAttribute('aria-label','字幕字体');
         for(const [key,[label]] of Object.entries(FONT_OPTIONS)){const o=node('option','',label);o.value=key;font.append(o);}
         font.value=prefs.font;font.onchange=()=>{prefs.font=font.value;applyStyle(s);};row('字幕字体',font);
@@ -2560,6 +3037,7 @@
                 void metadata(s).catch(() => { }); }));
     }
     function renderExternal(s, sub, sh) {
+        if(prefs.assEffects&&s.assText){const d=button('',showAssDiagnostic);d.dataset.assStatus=s.owner?'secondary':'primary';d.setAttribute('aria-label','ASS 特效诊断');sub.append(d);if(s.assFailure&&assEligible(s))sub.append(button('特效加载失败 · 重试',()=>{s.assFailure=null;reconcileAss(s);render();}));}
         if (s.cloudRetry)
             sub.append(button('重试网盘字幕', () => void loadCloud(s, s.cloudRetry)), node('div', 'sep'));
         sub.append(button('从本地导入…', () => { cancelAuto(s); fileTarget=s; sh.querySelector('.file').click(); }), button('从网盘导入…', () => openCloud(s)));
@@ -2633,6 +3111,7 @@
         sh.querySelector('.trigger').title = s.status || '';
         renderCloud(root);
         showProgress(s);
+        updateAssStatus();
         fitPanel();
         if (view) {
             if (entering)
@@ -2857,6 +3336,7 @@
                 session.layout = layout;
                 applyStyle(session, false);
             }
+            reconcileAss(session);
             void loadWindow(session);
             if(session.dualEnabled) { void loadWindow(session.secondary); layoutLinked(session); }
         }
@@ -2877,10 +3357,13 @@
             this.listen(document, 'keydown', e => { if (e.key === 'Escape' && open && !cloudOpen)
                 setOpen(false); }, true);
             this.listen(window, 'hashchange', tick);
-            this.listen(window, 'resize', fitPanel);
+            this.listen(window, 'resize', ()=>{fitPanel();if(session)reconcileAss(session);});
+            this.listen(document, 'enterpictureinpicture', tick, true);
+            this.listen(document, 'leavepictureinpicture', tick, true);
             this.listen(window, 'pagehide', event => { if (!event.persisted)
                 this.dispose(); });
             GM_registerMenuCommand('字幕菜单 / 检测内嵌字幕', () => { tick(); setOpen(true); });
+            GM_registerMenuCommand('ASS 特效诊断',showAssDiagnostic);
             GM_registerMenuCommand('关闭脚本字幕', () => { if (session)
                 {closeByUser(session);if(session.dualEnabled)closeByUser(session.secondary);} });
             this.timer = setInterval(tick, 500);
@@ -2892,6 +3375,7 @@
             for (const release of this.disposers.splice(0))
                 release();
             init(null);
+            releaseAssAssets();
             clearTimeout(closeTimer);
             clearTimeout(panelHideTimer);
             clearTimeout(subHideTimer);
@@ -2899,6 +3383,7 @@
             host = null;
             restoreNativeControls();
             document.getElementById(NATIVE_STYLE_ID)?.remove();
+            document.getElementById('qds-caption-style')?.remove();
             instanceRoot.removeAttribute(instanceAttr);
         }
     }
