@@ -263,6 +263,13 @@ import { showProgress } from './progress.mjs';
         row('偏移时间（秒）', shift);
         row('外挂编码', select(['auto', 'utf-8', 'gb18030', 'utf-16le', 'utf-16be', 'big5'].map(x => [x, x === 'auto' ? '自动检测' : x]), s.encoding, v => { s.encoding = v; const f = s.local.get(s.selection) || s.cloud.get(s.selection); if (f)
             void external(s, f.name, f.bytes, s.selection, null, false).catch(e => status(s, e.message)); }));
+        row('ASS 原始特效',toggleControl('ASS 原始特效',viewState.prefs.assEffects,'主副字幕均支持原始特效与繁简转换；同步模式按上下区域等比缩放，关闭同步保留原始位置。首次开启后加载引擎与 CJK 字体，后续优先使用持久化缓存。',next=>{viewState.prefs.assEffects=next;const root=rootSession(s);root.assFailure=null;root.secondary.assFailure=null;applyStyle(s);render();}));
+        if(viewState.prefs.assEffects){const diagnostic=button('',showAssDiagnostic);diagnostic.dataset.assStatus='true';diagnostic.setAttribute('aria-label','ASS 特效诊断');p.append(diagnostic);}
+        p.append(node('div','sep'),button('存储与自动化 ›',()=>navigateSettings('storage')));
+    }
+    function renderStorage(s,p) {
+        const header=node('div','setting-head'),back=button('‹ 存储与自动化',()=>navigateSettings('settings'));header.append(back);p.append(header);
+        const row=(label,control)=>{const r=node('div','settings');r.append(node('span','',label),control);p.append(r);};
         const memory = node('div', 'cache-controls'), memoryMode = toggleControl('字幕记忆', choiceState.choices.enabled, '记忆当前视频的字幕选择', next => { choiceState.choices.enabled = next; choiceState.choiceEpoch++; persistChoices(); });
         const forget = node('button', 'cache-clear', '清除');
         forget.type = 'button';
@@ -275,8 +282,6 @@ import { showProgress } from './progress.mjs';
         const autoMode = toggleControl('自动匹配外挂字幕', viewState.prefs.autoMatch, '打开视频时查找同目录字幕，仅唯一匹配时自动加载', next => { viewState.prefs.autoMatch = next; if (!next)
             cancelAuto(rootSession(s)); applyStyle(s); });
         row('自动匹配外挂字幕', autoMode);
-        row('ASS 原始特效',toggleControl('ASS 原始特效',viewState.prefs.assEffects,'主副字幕均支持原始特效与繁简转换；同步模式按上下区域等比缩放，关闭同步保留原始位置。首次开启后加载引擎与 CJK 字体，后续优先使用持久化缓存。',next=>{viewState.prefs.assEffects=next;const root=rootSession(s);root.assFailure=null;root.secondary.assFailure=null;applyStyle(s);render();}));
-        if(viewState.prefs.assEffects){const diagnostic=button('',showAssDiagnostic);diagnostic.dataset.assStatus='true';diagnostic.setAttribute('aria-label','ASS 特效诊断');p.append(diagnostic);}
         appendCacheRow(p,{
             label:'字幕缓存',read:diskStats,clear:diskClear,
             prompt:'清空本地内嵌字幕缓存？当前已显示字幕不受影响。',
@@ -347,11 +352,15 @@ import { showProgress } from './progress.mjs';
         parent('内嵌字幕', 'embedded', current ? title(current) : '');
         parent('外挂字幕', 'external', ext?.name || '');
         parent('繁简转换', 'conversion', ({ original: '原始字幕', simplified: '简体', traditional: '繁体' })[viewState.prefs.conversion]);
-        const exportEntry=button(exportEntryLabel(root.exportJob), () => { navigateSettings('export'); if(!root.meta&&!root.metaPromise)void metadata(root).catch(()=>{}); });exportEntry.dataset.exportEntry='true';p.append(exportEntry);
+        const toolsEntry=button(root.exportJob?`字幕工具（${root.exportJob.percent??0}%） ›`:'字幕工具 ›',()=>navigateSettings('tools'));toolsEntry.dataset.toolsEntry='true';p.append(toolsEntry);
         p.append(node('div', 'sep'), button('字幕设置 ›', () => navigateSettings('settings')), button(root.dualEnabled ? (s.owner?'关闭副字幕':'关闭主字幕') : '关闭字幕', () => closeByUser(s), !s.selection));
     }
+    function renderTools(root,p) {
+        const header=node('div','setting-head');header.append(button('‹ 字幕工具',()=>navigateSettings('main')));p.append(header);
+        const exportEntry=button(exportEntryLabel(root.exportJob), () => { navigateSettings('export'); if(!root.meta&&!root.metaPromise)void metadata(root).catch(()=>{}); });exportEntry.dataset.exportEntry='true';p.append(exportEntry);
+    }
     function renderExport(root,p) {
-        const head=node('div','setting-head'), back=button('‹ 导出字幕',()=>navigateSettings('main'));
+        const head=node('div','setting-head'), back=button('‹ 导出字幕',()=>navigateSettings('tools'));
         const cancel=button('取消导出',()=>{root.exportJob?.ac.abort();exportStatus(root);});cancel.dataset.exportCancel='true';
         head.append(back,cancel);p.append(head);
         const row=node('div','settings'),mode=node('select');mode.dataset.exportConversion='true';mode.setAttribute('aria-label','导出繁简转换');
@@ -452,6 +461,10 @@ import { showProgress } from './progress.mjs';
             renderSettings(s, p);
         else if (viewState.menuPage === 'advanced')
             renderAdvanced(s,p);
+        else if (viewState.menuPage === 'storage')
+            renderStorage(s,p);
+        else if (viewState.menuPage === 'tools')
+            renderTools(root,p);
         else if (viewState.menuPage === 'export')
             renderExport(root,p);
         else

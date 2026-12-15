@@ -93,7 +93,7 @@ with sync_playwright() as pw:
  main();button('关闭字幕').click();p.wait_for_timeout(100);check(not showtracks(),'manual close');check(not p.locator('video').get_attribute('data-qds-styled'),'style mark removed')
  # Control rebuild, new video automatic matching and fullscreen geometry.
  p.evaluate("""()=>{const bar=document.querySelector('.vjs-control-bar');const replacement=bar.cloneNode(true);bar.replaceWith(replacement);}""");p.wait_for_timeout(700);check(h.count()==1 and p.locator('.Toolbar--subtitles-box--test').is_hidden(),'toolbar rebuild keeps one entry')
- settings();h.get_by_role('switch',name='自动匹配外挂字幕',exact=True).click();p.mouse.move(10,10);p.wait_for_timeout(350)
+ settings();button('存储与自动化 ›').click();h.get_by_role('switch',name='自动匹配外挂字幕',exact=True).click();p.mouse.move(10,10);p.wait_for_timeout(350)
  p.evaluate("""()=>{location.hash='/video/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';window.mediaURL='https://media.quark.cn/other.mp4';}""");p.wait_for_function("()=>Array.from(document.querySelector('video').textTracks).some(t=>t.mode==='showing'&&Array.from(t.cues).some(c=>c.text.includes('Cloud subtitle')))",timeout=5000)
  check(len(showtracks())==1,'new video has no inherited secondary; unique auto match works')
  main();check(not h.get_by_role('switch',name='双字幕',exact=True).get_attribute('aria-checked')=='true','dual state isolated by video')

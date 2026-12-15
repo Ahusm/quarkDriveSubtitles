@@ -208,6 +208,7 @@ import { collectSrt, exportFilename } from '../services/export.mjs';
     function exportStatus(root) {
         if (!root || runtimeState.session!==root || !runtimeState.host) return;
         const job=root.exportJob, sh=runtimeState.host.shadowRoot;
+        const tools=sh.querySelector('[data-tools-entry]');if(tools)tools.textContent=job?`字幕工具（${job.percent??0}%） ›`:'字幕工具 ›';
         const entry=sh.querySelector('[data-export-entry]');if(entry)entry.textContent=exportEntryLabel(job);
         const indicator=sh.querySelector('[data-export-status]');
         if (indicator) { indicator.textContent=job ? job.label : root.exportResult || '选择内嵌字幕轨道'; indicator.title=indicator.textContent; }
