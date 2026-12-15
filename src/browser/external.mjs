@@ -73,7 +73,7 @@ import { viewState } from '../ui/style.mjs';
                 if (!valid())
                     return;
                 if (!supported(f.name)) {
-                    status(s, '仅支持 SRT/VTT/ASS/SSA/TTML/DFXP');
+                    status(s, '支持格式：SRT/VTT/ASS/SSA/TTML/DFXP');
                     continue;
                 }
                 try {
@@ -195,7 +195,7 @@ import { viewState } from '../ui/style.mjs';
     catch (e) {
         if (active(s) && s.cloudLoad === job && s.intent === intent && (manual || epoch === choiceState.choiceEpoch) && !job?.signal.aborted) {
             s.cloudRetry = f;
-            status(s, `网盘字幕失败：${e.message}（可手动重试）`);
+            status(s, `网盘字幕失败：${e.message}`);
         }
     }
     finally {

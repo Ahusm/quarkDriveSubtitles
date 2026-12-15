@@ -165,8 +165,8 @@ import { convertAssDocument, scaleAssDocument } from '../core/conversion.mjs';
         if(s.assFailure)return {short:'特效加载失败 · 已回退',detail:s.assFailure};
         if(s.assRender?.ready){
             const a=s.assRender,report=a.fontReport,unknown=report?.unknown||[];
-            const fontDetail=report?`；声明字体名称匹配 ${report.matched.length} 项，未确认 ${unknown.length} 项${report.truncated?'（已截断）':''}${unknown.length?'：'+unknown.slice(0,8).join('、'):''}。未确认名称可能由引擎回退；名称匹配不保证实际字形或渲染。`:'';
-            return {short:unknown.length?'特效就绪 · 字体待确认 '+unknown.length:'特效引擎已就绪',detail:'Worker 已报告就绪；繁简模式：'+a.mode+'；字号：'+a.scale+'%'+fontDetail};
+            const fontDetail=report?`；声明字体名称匹配 ${report.matched.length} 项，未确认 ${unknown.length} 项${report.truncated?'（已截断）':''}${unknown.length?'：'+unknown.slice(0,8).join('、'):''}`:'';
+            return {short:unknown.length?'特效就绪 · 字体待确认 '+unknown.length:'特效引擎已就绪',detail:'引擎就绪；繁简模式：'+a.mode+'；字号：'+a.scale+'%'+fontDetail};
         }
         return {short:'特效加载中…',detail:s.assRender?.stage||assAssetStage};
     }
@@ -192,7 +192,7 @@ import { convertAssDocument, scaleAssDocument } from '../core/conversion.mjs';
             // Hidden rows are already inaccessible. Never clear an independent
             // busy/disabled flag owned by an asynchronous operation.
             if(row.hidden!==hidden)row.hidden=hidden;
-            const tip=kind==='native'&&ready.length?'仅影响普通文本字幕':kind.startsWith('scale-')?'独立调整此轨道的 ASS 字号，拖动时预览':'';
+            const tip=kind==='native'&&ready.length?'仅影响普通文本字幕':kind.startsWith('scale-')?'ASS 字号实时预览':'';
             if(row.title!==tip)row.title=tip;
         }
     }
@@ -207,7 +207,7 @@ import { convertAssDocument, scaleAssDocument } from '../core/conversion.mjs';
     function showAssDiagnostic(){
         const s=runtimeState.session,slots=s?.dualEnabled?[s,s.secondary]:[s];
         const text=['ASS 特效诊断',...slots.flatMap(slot=>{const x=assState(slot);return [(slot?.owner?'副字幕：':'主字幕：')+x.short,x.detail];}),'资源阶段：'+assAssetStage,'引擎缓存命中：'+assCacheHits+'/'+(assCacheHits+assCacheMisses),'双字幕：'+(s?.dualEnabled?'开启':'关闭'),'同步分区：'+(viewState.prefs.secondarySync?'开启':'关闭'),'繁简转换：'+viewState.prefs.conversion].join('\n');
-        log(text);window.prompt('请复制诊断内容（不包含字幕正文或视频地址）',text);
+        log(text);window.prompt('复制 ASS 诊断内容',text);
     }
     function disposeAss(s,restore=true){
         const a=s?.assRender;if(!a)return;

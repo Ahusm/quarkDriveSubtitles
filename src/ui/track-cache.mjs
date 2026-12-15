@@ -33,7 +33,7 @@ import { viewState } from './style.mjs';
             const known=state.disk!==null;
             badge.textContent=coverageLabel(c,known);
             badge.dataset.complete=String(c.total>0&&c.available===c.total);
-            badge.title=`原始样本 ${c.available}/${c.total} · 内存 ${c.local}/${c.total} · 持久化 ${known?c.persisted+'/'+c.total:'未知'}。${c.persisted===c.total&&c.total?'当前磁盘缓存完整；有效期、清理和淘汰可能改变状态。':c.available===c.total&&c.total?'本次会话无需再次请求字幕样本；刷新后仅保留磁盘缓存。':!known?'持久化缓存不可用或未检测完成。':'缺失样本将在播放或导出时按需下载。'}`;
+            badge.title=`样本 ${c.available}/${c.total} · 内存 ${c.local}/${c.total} · 磁盘 ${known?c.persisted+'/'+c.total:'未知'}`;
             badge.parentElement.title=badge.title;
         }
     }

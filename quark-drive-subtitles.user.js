@@ -1800,13 +1800,13 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
             const item = runtimeState.host.shadowRoot.querySelector(`.parent[data-kind="${kind}"]`);
             if (!item)
                 continue;
-            const small = item.querySelector('small'), task = tasks.filter(t => t.kind === kind).at(-1);
+            const value = item.querySelector('.item-value'), task = tasks.filter(t => t.kind === kind).at(-1);
             if (!task) {
                 const failure = kind === 'embedded' ? (s.metaError || s.failedWindows?.size) : s.cloudRetry;
-                small.textContent = failure ? '加载失败 ›' : item.dataset.value ? item.dataset.value + ' ›' : '›';
+                value.textContent = failure ? '加载失败 ›' : item.dataset.value ? item.dataset.value + ' ›' : '›';
                 item.removeAttribute('data-loading');
                 if (failure)
-                    item.title = '加载失败，可在二级菜单重试';
+                    item.title = '加载失败 · 重试';
                 else
                     item.removeAttribute('title');
                 continue;
@@ -1815,7 +1815,7 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
             const segment = task.label.match(/（(\d+\/\d+) 段）/);
             const stage = task.label.includes('索引') ? '检测' : '加载';
             const retry = [...task.retries?.values() || []].sort((a, b) => b.attempt - a.attempt)[0];
-            small.textContent = retry ? `重试 ${retry.attempt}/${retry.max}${known ? ' ' + pct + '%' : ''} ›` : (segment ? segment[1] + ' ' : stage + ' ') + (known ? pct + '%' : '中…') + ' ›';
+            value.textContent = retry ? `重试 ${retry.attempt}/${retry.max}${known ? ' ' + pct + '%' : ''} ›` : (segment ? segment[1] + ' ' : stage + ' ') + (known ? pct + '%' : '中…') + ' ›';
             item.dataset.loading = 'true';
             item.title = task.label + (known ? ` ${pct}%` : '') + (retry ? ` · ${retry.message}，重试 ${retry.attempt}/${retry.max}` : '');
         }
@@ -1978,8 +1978,8 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
         if(s.assFailure)return {short:'特效加载失败 · 已回退',detail:s.assFailure};
         if(s.assRender?.ready){
             const a=s.assRender,report=a.fontReport,unknown=report?.unknown||[];
-            const fontDetail=report?`；声明字体名称匹配 ${report.matched.length} 项，未确认 ${unknown.length} 项${report.truncated?'（已截断）':''}${unknown.length?'：'+unknown.slice(0,8).join('、'):''}。未确认名称可能由引擎回退；名称匹配不保证实际字形或渲染。`:'';
-            return {short:unknown.length?'特效就绪 · 字体待确认 '+unknown.length:'特效引擎已就绪',detail:'Worker 已报告就绪；繁简模式：'+a.mode+'；字号：'+a.scale+'%'+fontDetail};
+            const fontDetail=report?`；声明字体名称匹配 ${report.matched.length} 项，未确认 ${unknown.length} 项${report.truncated?'（已截断）':''}${unknown.length?'：'+unknown.slice(0,8).join('、'):''}`:'';
+            return {short:unknown.length?'特效就绪 · 字体待确认 '+unknown.length:'特效引擎已就绪',detail:'引擎就绪；繁简模式：'+a.mode+'；字号：'+a.scale+'%'+fontDetail};
         }
         return {short:'特效加载中…',detail:s.assRender?.stage||assAssetStage};
     }
@@ -2005,7 +2005,7 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
             // Hidden rows are already inaccessible. Never clear an independent
             // busy/disabled flag owned by an asynchronous operation.
             if(row.hidden!==hidden)row.hidden=hidden;
-            const tip=kind==='native'&&ready.length?'仅影响普通文本字幕':kind.startsWith('scale-')?'独立调整此轨道的 ASS 字号，拖动时预览':'';
+            const tip=kind==='native'&&ready.length?'仅影响普通文本字幕':kind.startsWith('scale-')?'ASS 字号实时预览':'';
             if(row.title!==tip)row.title=tip;
         }
     }
@@ -2020,7 +2020,7 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
     function showAssDiagnostic(){
         const s=runtimeState.session,slots=s?.dualEnabled?[s,s.secondary]:[s];
         const text=['ASS 特效诊断',...slots.flatMap(slot=>{const x=assState(slot);return [(slot?.owner?'副字幕：':'主字幕：')+x.short,x.detail];}),'资源阶段：'+assAssetStage,'引擎缓存命中：'+assCacheHits+'/'+(assCacheHits+assCacheMisses),'双字幕：'+(s?.dualEnabled?'开启':'关闭'),'同步分区：'+(viewState.prefs.secondarySync?'开启':'关闭'),'繁简转换：'+viewState.prefs.conversion].join('\n');
-        log(text);window.prompt('请复制诊断内容（不包含字幕正文或视频地址）',text);
+        log(text);window.prompt('复制 ASS 诊断内容',text);
     }
     function disposeAss(s,restore=true){
         const a=s?.assRender;if(!a)return;
@@ -2325,7 +2325,7 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
                 }
             })().catch(e => { s.metaPromise = null; if (active(s)) {
                 s.metaError = e.message;
-                status(s, `内嵌字幕检测失败：${e.message}（可手动重试）`);
+                status(s, `内嵌字幕检测失败：${e.message}`);
                 if(['export','cache'].includes(viewState.menuPage))render();
             } throw e; });
         }
@@ -2342,7 +2342,7 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
         if (intent !== s.intent)
             return;
         const t = m.tracks.find(x => x.id === id);
-        assert(t && embeddedCodecSupported(t.codec), '此字幕格式暂不支持');
+        assert(t && embeddedCodecSupported(t.codec), '此字幕格式不支持');
         if (!s.indexes.has(id))
             s.indexes.set(id, indexTrack(m, t));
         try{activate(s, `embedded:${id}`, title(t), t.language);}finally{intent=s.intent;}
@@ -2435,7 +2435,7 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
             if (active(s) && s.job === job && !ac.signal.aborted) {
                 s.failedWindows ??= new Map();
                 s.failedWindows.set(failedWindow, e.message);
-                status(s, `字幕加载失败：${e.message}（可手动重试，已加载字幕保留）`);
+                status(s, `字幕加载失败：${e.message}`);
             }
         }
         finally {
@@ -2477,7 +2477,7 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
         try {
             const fence=await diskFence();check();
             const m=await metadata(root);check();
-            const t=m.tracks.find(x=>x.id===id);assert(embeddedCodecSupported(t?.codec),'此字幕格式暂不支持导出');
+            const t=m.tracks.find(x=>x.id===id);assert(embeddedCodecSupported(t?.codec),'此字幕格式不支持导出');
             if(!root.indexes.has(id))root.indexes.set(id,indexTrack(m,t));
             let name=root.fileInfo?.file_name;
             if(!caching && !name && validFid(root.fid)) {
@@ -2500,7 +2500,7 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
             const cache=root.raw.get(id);
             if(!cache)root.raw.set(id,result.raw);
             else for(const [k,v] of result.raw)if(!cache.has(k))cache.set(k,v);
-            if(caching){root.cacheResult= root.diskAsset&&persisted&&cacheEpoch===diskEpoch?'预缓存完成 · 持久化状态以轨道检测为准':'预缓存完成 · 仅保证本次会话内存可用';return;}
+            if(caching){root.cacheResult= root.diskAsset&&persisted&&cacheEpoch===diskEpoch?'预缓存完成':'预缓存完成 · 内存缓存';return;}
             job.percent=100;job.label='正在保存 · 100%';exportStatus(root);
             const filename=exportFilename(name||`video-${root.fid||'subtitle'}`,t);
             saveSrtFile(result.text,job.conversion==='original'?filename:filename.replace(/\.srt$/,job.conversion==='simplified'?'.zh-CN.srt':'.zh-TW.srt'));
@@ -2577,7 +2577,7 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
                 if (!valid())
                     return;
                 if (!supported(f.name)) {
-                    status(s, '仅支持 SRT/VTT/ASS/SSA/TTML/DFXP');
+                    status(s, '支持格式：SRT/VTT/ASS/SSA/TTML/DFXP');
                     continue;
                 }
                 try {
@@ -2699,7 +2699,7 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
     catch (e) {
         if (active(s) && s.cloudLoad === job && s.intent === intent && (manual || epoch === choiceState.choiceEpoch) && !job?.signal.aborted) {
             s.cloudRetry = f;
-            status(s, `网盘字幕失败：${e.message}（可手动重试）`);
+            status(s, `网盘字幕失败：${e.message}`);
         }
     }
     finally {
@@ -3147,7 +3147,7 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
             const known=state.disk!==null;
             badge.textContent=coverageLabel(c,known);
             badge.dataset.complete=String(c.total>0&&c.available===c.total);
-            badge.title=`原始样本 ${c.available}/${c.total} · 内存 ${c.local}/${c.total} · 持久化 ${known?c.persisted+'/'+c.total:'未知'}。${c.persisted===c.total&&c.total?'当前磁盘缓存完整；有效期、清理和淘汰可能改变状态。':c.available===c.total&&c.total?'本次会话无需再次请求字幕样本；刷新后仅保留磁盘缓存。':!known?'持久化缓存不可用或未检测完成。':'缺失样本将在播放或导出时按需下载。'}`;
+            badge.title=`样本 ${c.available}/${c.total} · 内存 ${c.local}/${c.total} · 磁盘 ${known?c.persisted+'/'+c.total:'未知'}`;
             badge.parentElement.title=badge.title;
         }
     }
@@ -3182,11 +3182,11 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
         const tools=sh.querySelector('[data-tools-entry]');if(tools)tools.textContent=job?`字幕工具（${job.percent??0}%） ›`:'字幕工具 ›';
         const entry=sh.querySelector('[data-export-entry]');if(entry)entry.textContent=exportEntryLabel(job);
         const cacheEntry=sh.querySelector('[data-cache-entry]');if(cacheEntry)cacheEntry.textContent=cacheEntryLabel(job);
-        const cacheIndicator=sh.querySelector('[data-cache-status]');if(cacheIndicator){cacheIndicator.textContent=job?job.label:root.cacheResult||'选择需要预缓存的内嵌字幕';cacheIndicator.title=cacheIndicator.textContent;}
+        const cacheIndicator=sh.querySelector('[data-cache-status]');if(cacheIndicator){cacheIndicator.textContent=job?job.label:root.cacheResult||'';cacheIndicator.title=cacheIndicator.textContent;}
         const cacheCancel=sh.querySelector('[data-cache-cancel]');if(cacheCancel)cacheCancel.hidden=job?.kind!=='cache'||job.ac.signal.aborted;
         for(const row of sh.querySelectorAll('[data-cache-action]'))row.disabled=!!job||row.dataset.supported!=='true';
         const indicator=sh.querySelector('[data-export-status]');
-        if (indicator) { indicator.textContent=job ? job.label : root.exportResult || '选择内嵌字幕轨道'; indicator.title=indicator.textContent; }
+        if (indicator) { indicator.textContent=job ? job.label : root.exportResult || ''; indicator.title=indicator.textContent; }
         const cancel=sh.querySelector('[data-export-cancel]'); if(cancel) cancel.hidden=!job || job.kind==='cache' || job.ac.signal.aborted;
         const conversion=sh.querySelector('[data-export-conversion]');if(conversion)conversion.disabled=!!job;
         for(const row of sh.querySelectorAll('[data-export-track-id]')) row.disabled=!!job || row.dataset.supported!=='true';
@@ -3225,11 +3225,11 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
     .item:hover,.item[data-open=true]{background:#ffffff12}
     .item[aria-checked=true],.item[aria-checked=true]:hover{background:hsla(0,0%,100%,.2);border-radius:8px}
     .parent{display:flex;align-items:center;justify-content:space-between;gap:10px}
-    .parent[data-loading=true] small{color:#fff;font-variant-numeric:tabular-nums}
-    .parent small{color:#aaa;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:104px}
+    .parent[data-loading=true] .item-value{color:#fff;font-variant-numeric:tabular-nums}
+    .parent .item-value{color:inherit;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:104px;min-width:0}
     .dual-row{display:flex;align-items:center;justify-content:space-between;padding:6px 10px;gap:8px}
     .dual-seg{margin:3px 6px}.dual-seg button{flex:1;white-space:nowrap}.item:disabled{opacity:.45;cursor:default}
-    .head{padding:5px 10px;color:#a6a6a6;font-size:12px;overflow-wrap:anywhere}
+    .head{padding:7px 10px;overflow-wrap:anywhere}
     .sep{border-top:1px solid #ffffff16;margin:5px 0}
     .settings{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:50px;padding:7px 10px}
     .settings select,.settings input[type=number]{background:#1e1e1e;color:#fff;border:1px solid #555;border-radius:6px;padding:6px;max-width:150px}
@@ -3238,9 +3238,9 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
     .range-control input[type=range]{flex:1 1 90px;min-width:32px;width:90px;margin:0}
     .settings .range-control input[type=number]{width:62px;min-width:0;padding:4px 3px;text-align:right;font-variant-numeric:tabular-nums;appearance:textfield;-moz-appearance:textfield}
     .range-control input[type=number]::-webkit-inner-spin-button,.range-control input[type=number]::-webkit-outer-spin-button{-webkit-appearance:none;margin:0}
-    .range-control .range-unit{flex:none;color:#aaa;font-size:12px}
+    .range-control .range-unit{flex:none}
     [hidden]{display:none!important}
-    .group-label{padding:8px 10px 2px;font-size:12px;color:#a6a6a6}
+    .group-label{padding:9px 10px 3px;font-weight:600}
     .group-label:not(:first-child){margin-top:3px}
     .settings input[type=color]{width:34px;height:28px;background:none;border:0}
     .seg{display:flex;background:#222;border-radius:7px;padding:2px}
@@ -3252,8 +3252,7 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
     .export-list .item{min-height:39px}
     .track-cache-row{display:flex;align-items:center;justify-content:space-between;gap:8px}
     .track-cache-title{min-width:0;overflow-wrap:anywhere}
-    .track-cache-state{flex:none;color:#aaa;font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap}
-    .track-cache-state[data-complete=true]{color:#c7d6ff}
+    .track-cache-state{flex:0 1 auto;min-width:0;font-variant-numeric:tabular-nums;text-align:right;overflow-wrap:anywhere}
     .setting-head [data-export-cancel]:disabled{opacity:.35;cursor:default}
     .settings.cache-row{gap:8px}
     .cache-row>span{flex:none;white-space:nowrap}
@@ -3264,13 +3263,13 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
     .memory-switch[aria-checked=true]::after{transform:translateX(22px)}
     @media(prefers-reduced-motion:reduce){.memory-switch,.memory-switch::after{transition:none}
     }
-    .cache-size{color:#aaa;font-size:13px;font-variant-numeric:tabular-nums;white-space:nowrap;min-width:0;overflow:hidden;text-overflow:ellipsis}
+    .cache-size{font-variant-numeric:tabular-nums;white-space:nowrap;min-width:0;overflow:hidden;text-overflow:ellipsis}
     .cache-clear{flex:none;white-space:nowrap;word-break:keep-all;min-width:48px;padding:6px 10px;background:#303030;border:0;border-radius:6px;line-height:1.4}
     .cache-clear:hover{background:#444}
     .cache-clear:disabled{opacity:.5;cursor:default}
     .setting-head{display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #ffffff16;margin-bottom:4px}
     .setting-head button{background:none;border:0;padding:8px}
-    .setting-head button:last-child{color:#aaa;font-size:12px}
+    .setting-head button:last-child{font:inherit}
     .shift{display:flex;align-items:center;gap:8px}
     .shift button{background:#303030;border:0;border-radius:100%;width:26px;height:26px}
     .shift input{width:74px;text-align:center}
@@ -3286,19 +3285,20 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
     .files{height:min(44vh,340px);overflow:auto;padding:0 16px;scrollbar-width:none;-ms-overflow-style:none}
     .files .item{border-radius:5px;display:flex;align-items:center;gap:10px}
     .files .item[aria-checked=true]{background:hsla(0,0%,100%,.2);border-radius:8px}
-    .file-icon{color:#bbb;width:22px;text-align:center;flex:none}
+    .file-icon{width:22px;text-align:center;flex:none}
     .file-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-    .dialog-status{color:#aaa;padding:8px 20px;font-size:12px}
-    .selected-file{color:#bbb;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+    .dialog-status{padding:8px 20px}
+    .dialog-status:empty,.export-status:empty{display:none}
+    .selected-file{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
     @media(max-width:520px){.panel{gap:2px}
     .content{width:min(170px,calc(100vw - 16px))}
     .sub{width:210px}
     .settings{gap:5px}
-    .parent small{max-width:55px}
-    .parent[data-loading=true] small{max-width:84px}
+    .parent .item-value{max-width:55px}
+    .parent[data-loading=true] .item-value{max-width:84px}
     }
 
-    </style><button type="button" class="trigger" aria-expanded="false">字幕</button><div class="panel" hidden inert><div class="pane content"></div><div class="pane sub" hidden inert></div></div><input type="file" class="file" accept=".srt,.vtt,.ass,.ssa,.ttml,.dfxp" multiple hidden><dialog class="dialog" aria-label="选择网盘字幕"><div class="dialog-header"><strong>选择网盘字幕</strong><button class="close-dialog" aria-label="关闭">×</button></div><div class="nav"></div><div class="files"></div><div class="dialog-status" role="status"></div><div class="dialog-footer"><div class="selected-file">未选择文件</div><button class="cancel-dialog">取消</button><button class="primary confirm-dialog" disabled>导入字幕</button></div></dialog>`;
+    </style><button type="button" class="trigger" aria-expanded="false">字幕</button><div class="panel" hidden inert><div class="pane content"></div><div class="pane sub" hidden inert></div></div><input type="file" class="file" accept=".srt,.vtt,.ass,.ssa,.ttml,.dfxp" multiple hidden><dialog class="dialog" aria-label="选择网盘字幕"><div class="dialog-header"><strong>选择网盘字幕</strong><button class="close-dialog" aria-label="关闭">×</button></div><div class="nav"></div><div class="files"></div><div class="dialog-status" role="status"></div><div class="dialog-footer"><div class="selected-file">选择字幕文件</div><button class="cancel-dialog">取消</button><button class="primary confirm-dialog" disabled>导入字幕</button></div></dialog>`;
         for (const type of ['click', 'dblclick', 'pointerdown', 'pointerup', 'mousedown', 'mouseup', 'keydown', 'keyup'])
             el.addEventListener(type, e => e.stopPropagation());
         sh.querySelector('.trigger').onclick = () => setOpen(true);
@@ -3358,7 +3358,7 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
         }
         files.scrollTop = scroll;
         sh.querySelector('.dialog-status').textContent = s.status;
-        sh.querySelector('.selected-file').textContent = viewState.cloudChoice?.file_name || '未选择文件';
+        sh.querySelector('.selected-file').textContent = viewState.cloudChoice?.file_name || '选择字幕文件';
         sh.querySelector('.confirm-dialog').disabled = !viewState.cloudChoice || s.browseLoading;
     }
     function toggleControl(label, checked, title, change) {
@@ -3412,7 +3412,7 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
             o.value = val;
             x.append(o);
         } x.setAttribute('aria-label','外挂编码');x.value = value; x.onchange = () => change(x.value); return x; };
-        group('普通字幕样式（主副共用）','native');
+        group('普通字幕样式','native');
         const seg = node('div', 'seg');
         for (const [v, n] of [['small', '小'], ['normal', '标准'], ['large', '大'], ['huge', '极大']]) {
             const b = node('button', '', n);
@@ -3435,7 +3435,7 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
         group('位置与布局','layout');
         const positionSlider=(key,label)=>row(label,preferenceRange(key,label,0,100,1),'position');
         if (s.owner) {
-            row('同步主字幕设置', toggleControl('同步主字幕设置', viewState.prefs.secondarySync, '副字幕跟随主字幕位置；ASS 原始特效采用上下分区，时间偏移仍独立', next => {
+            row('同步主字幕设置', toggleControl('同步主字幕设置', viewState.prefs.secondarySync, '同步主副字幕位置', next => {
                 viewState.prefs.secondarySync = next; applyStyle(s); render();
             }));
         }
@@ -3465,7 +3465,7 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
         const assGroup=node('div');assGroup.dataset.assControl='ass';p.append(assGroup);
         const assHead=node('div','group-label','ASS 原始特效');assGroup.append(assHead);rowParent=assGroup;
 
-        row('ASS 原始特效',toggleControl('ASS 原始特效',viewState.prefs.assEffects,'主副字幕均支持原始特效与繁简转换；同步模式按上下区域等比缩放，关闭同步保留原始位置。首次开启后加载引擎与 CJK 字体，后续优先使用持久化缓存。',next=>{viewState.prefs.assEffects=next;const root=rootSession(s);root.assFailure=null;root.secondary.assFailure=null;applyStyle(s);render();}),'ass-toggle');
+        row('ASS 原始特效',toggleControl('ASS 原始特效',viewState.prefs.assEffects,'使用 ASS 原始样式与特效',next=>{viewState.prefs.assEffects=next;const root=rootSession(s);root.assFailure=null;root.secondary.assFailure=null;applyStyle(s);render();}),'ass-toggle');
         if(viewState.prefs.assEffects){
         // Each role has its own persisted scale; linked positioning never links fonts.
         for(const slot of [rootSession(s),rootSession(s).secondary]){
@@ -3474,9 +3474,9 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
             row(role+' ASS 字号',control,slot.owner?'scale-secondary':'scale-primary');
         }
             const fontInput=node('input');fontInput.type='file';fontInput.accept='.ttf,.otf';fontInput.multiple=true;fontInput.hidden=true;
-            const fontLabel=node('div','head',`本页本地字体：${localAssFontCount()} 个（不保存、不上传）`);fontLabel.setAttribute('role','status');
+            const fontLabel=node('div','head',`已加载 ${localAssFontCount()} 个字体`);fontLabel.setAttribute('role','status');fontLabel.hidden=!localAssFontCount();
             const choose=button('选择本地 ASS 字体…',()=>fontInput.click()),clear=button('清除本地 ASS 字体',()=>void changeFonts([]));clear.hidden=!localAssFontCount();choose.dataset.assControl='ass-toggle';
-            const changeFonts=async files=>{choose.disabled=clear.disabled=true;try{await replaceLocalAssFonts(files);fontLabel.textContent=`本页本地字体：${localAssFontCount()} 个（不保存、不上传）`;}catch(e){fontLabel.textContent='字体加载失败：'+e.message;}finally{choose.disabled=false;clear.disabled=false;clear.hidden=!localAssFontCount();}};
+            const changeFonts=async files=>{choose.disabled=clear.disabled=true;try{await replaceLocalAssFonts(files);fontLabel.textContent=`已加载 ${localAssFontCount()} 个字体`;fontLabel.hidden=!localAssFontCount();}catch(e){fontLabel.hidden=false;fontLabel.textContent='字体加载失败：'+e.message;}finally{choose.disabled=false;clear.disabled=false;clear.hidden=!localAssFontCount();}};
             fontInput.onchange=()=>{const files=Array.from(fontInput.files||[]);fontInput.value='';if(files.length)void changeFonts(files);};
             assGroup.append(fontInput,choose,clear,fontLabel);
             for(const slot of assSlots){const diagnostic=button('',showAssDiagnostic);diagnostic.dataset.assStatus=slot===s?'true':slot.owner?'secondary':'primary';diagnostic.setAttribute('aria-label',`${slot.owner?'副':'主'}字幕 ASS 特效诊断`);assGroup.append(diagnostic);}}else if(localAssFontCount()){assGroup.append(button('清除本地 ASS 字体',()=>void replaceLocalAssFonts([]).then(render)));}
@@ -3490,28 +3490,28 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
         const forget = node('button', 'cache-clear', '清除');
         forget.type = 'button';
         forget.setAttribute('aria-label', '清除字幕选择记忆');
-        forget.title = '清除视频字幕选择，不清除字幕缓存';
+        forget.title = '清除字幕选择记录';
         forget.onclick = () => { if (!confirm('清除所有视频字幕选择记录？'))
             return; choiceState.choices = { enabled: choiceState.choices.enabled, videos: {}, secondaryVideos: {} }; choiceState.choiceEpoch++; persistChoices();forget.hidden=true; };
         memory.append(memoryMode, forget);
         forget.hidden=!Object.keys(choiceState.choices.videos).length&&!Object.keys(choiceState.choices.secondaryVideos).length;
         row('字幕记忆', memory);
-        const autoMode = toggleControl('自动匹配外挂字幕', viewState.prefs.autoMatch, '打开视频时查找同目录字幕，仅唯一匹配时自动加载', next => { viewState.prefs.autoMatch = next; if (!next)
+        const autoMode = toggleControl('自动匹配外挂字幕', viewState.prefs.autoMatch, '自动加载同目录唯一匹配字幕', next => { viewState.prefs.autoMatch = next; if (!next)
             cancelAuto(rootSession(s)); applyStyle(s); });
         row('自动匹配外挂字幕', autoMode);
-        const imported=importedExternalStats(s),clearImported=button(`清理未使用外挂字幕 · ${imported.count} 个 / ${formatCacheSize(imported.bytes)}`,()=>{if(confirm('清理当前会话未使用的本地及网盘字幕？本地文件需要重新导入，正在使用的主副字幕保留。')){clearUnusedImported(s);render();}});if(imported.count)p.append(clearImported);
+        const imported=importedExternalStats(s),clearImported=button(`清理未使用外挂字幕 · ${imported.count} 个 / ${formatCacheSize(imported.bytes)}`,()=>{if(confirm('清理未使用的外挂字幕？本地文件需重新导入。')){clearUnusedImported(s);render();}});if(imported.count)p.append(clearImported);
         p.append(node('div','sep'),node('div','group-label','全部缓存'));
         appendCacheRow(p,{
             label:'字幕缓存',read:diskStats,clear:diskClear,
-            prompt:'清空本地内嵌字幕缓存？当前已显示字幕不受影响。',
+            prompt:'清空全部内嵌字幕缓存？',
             detail:x=>`已用 ${formatCacheSize(x.bytes)} / ${DISK_LIMIT / MiB} MiB · ${x.assets} 个媒体版本`,
             unavailable:'本地字幕缓存不可用'
         });
         appendCacheRow(p,{
             label:'ASS 引擎缓存',read:assCacheStats,clear:assCacheClear,
-            prompt:'清空 ASS 引擎及字体缓存？当前渲染不受影响，下次刷新后重新下载。',
-            detail:x=>`${x.count}/4 个资源 · 90 天有效 · 与字幕缓存独立`,
-            unavailable:'引擎缓存不可用，将使用网络加载'
+            prompt:'清空 ASS 引擎及字体缓存？下次加载时重新下载。',
+            detail:x=>`${x.count}/4 个资源 · 有效期 90 天`,
+            unavailable:'引擎缓存不可用'
         });
     }
     const formatCacheSize=bytes=>bytes===0?'0 B':bytes<1024?`${bytes} B`:bytes<MiB?`${(bytes/1024).toFixed(1)} KiB`:`${(bytes/MiB).toFixed(1)} MiB`;
@@ -3561,7 +3561,7 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
         const parent = (label, kind, value) => { const b = button('', () => { if (viewState.menuPage !== kind) {
             viewState.menuPage = kind;
             render();
-        } }); b.classList.add('parent'); b.dataset.open = String(viewState.menuPage === kind); b.dataset.kind = kind; b.dataset.value = value || ''; b.append(node('span', '', label), node('small', '', value ? value + ' ›' : '›')); b.onmouseenter = () => { if (viewState.menuPage !== kind) {
+        } }); b.classList.add('parent'); b.dataset.open = String(viewState.menuPage === kind); b.dataset.kind = kind; b.dataset.value = value || ''; b.append(node('span', '', label), node('span', 'item-value', value ? value + ' ›' : '›')); b.onmouseenter = () => { if (viewState.menuPage !== kind) {
             viewState.menuPage = kind;
             render();
         } }; p.append(b); };
@@ -3588,12 +3588,12 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
         if(root.meta) {
             for(const t of root.meta.tracks) {
                 const role=root.selection===`embedded:${t.id}`?'（主字幕）':root.dualEnabled&&root.secondary.selection===`embedded:${t.id}`?'（副字幕）':'';
-                if(!embeddedCodecSupported(t.codec)){list.append(node('div','head',title(t)+'（暂不支持）'));continue;}
+                if(!embeddedCodecSupported(t.codec)){list.append(node('div','head',title(t)+'（不支持）'));continue;}
                 const b=button(title(t)+role,()=>void exportEmbedded(root,t.id));
                 b.dataset.exportTrackId=t.id;b.dataset.supported=String(embeddedCodecSupported(t.codec));b.title=title(t);if(embeddedCodecSupported(t.codec))trackCacheRow(b,t.id);list.append(b);
             }
             if(!root.meta.tracks.length)list.append(node('div','head','无内嵌字幕'));
-        } else list.append(button(root.metaPromise?'正在检测内嵌字幕…':'检测 / 重试内嵌字幕',()=>void metadata(root).catch(()=>{})));
+        } else list.append(button(root.metaPromise?'正在检测内嵌字幕…':'检测内嵌字幕',()=>void metadata(root).catch(()=>{})));
         exportStatus(root);
     }
     function renderCache(root,p) {
@@ -3602,9 +3602,9 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
         const state=node('div','export-status');state.dataset.cacheStatus='true';state.setAttribute('role','status');p.append(state);
         const list=node('div','export-list');p.append(list);
         if(root.meta){
-            for(const t of root.meta.tracks){if(!embeddedCodecSupported(t.codec)){list.append(node('div','head',title(t)+'（暂不支持）'));continue;}const b=button(title(t),()=>void prefetchEmbedded(root,t.id));b.dataset.cacheAction=String(t.id);b.dataset.supported=String(embeddedCodecSupported(t.codec));if(embeddedCodecSupported(t.codec))trackCacheRow(b,t.id);list.append(b);}
+            for(const t of root.meta.tracks){if(!embeddedCodecSupported(t.codec)){list.append(node('div','head',title(t)+'（不支持）'));continue;}const b=button(title(t),()=>void prefetchEmbedded(root,t.id));b.dataset.cacheAction=String(t.id);b.dataset.supported=String(embeddedCodecSupported(t.codec));if(embeddedCodecSupported(t.codec))trackCacheRow(b,t.id);list.append(b);}
             if(!root.meta.tracks.length)list.append(node('div','head','无内嵌字幕'));
-        }else list.append(button(root.metaPromise?'正在检测内嵌字幕…':'检测 / 重试内嵌字幕',()=>void metadata(root).catch(()=>{})));
+        }else list.append(button(root.metaPromise?'正在检测内嵌字幕…':'检测内嵌字幕',()=>void metadata(root).catch(()=>{})));
         exportStatus(root);
     }
     function renderEmbedded(s, sub) {
@@ -3612,7 +3612,7 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
             if (s.failedWindows?.size)
                 sub.append(button('重试加载字幕', () => retryWindow(s)), node('div', 'sep'));
             for (const t of s.meta.tracks) {
-                if(!embeddedCodecSupported(t.codec)){sub.append(node('div','head',title(t)+`（${t.codec} 暂不支持）`));continue;}
+                if(!embeddedCodecSupported(t.codec)){sub.append(node('div','head',title(t)+`（${t.codec} 不支持）`));continue;}
                 if(otherSlot(s)?.selection===`embedded:${t.id}`)continue;
                 const b = button(title(t), () => void embedded(s, t.id), s.selection === `embedded:${t.id}`);
                 b.title = title(t);
@@ -3624,7 +3624,7 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
                 sub.append(node('div', 'head', '无内嵌字幕'));
         }
         else
-            sub.append(button('检测 / 重试内嵌字幕', () => { if (active(s))
+            sub.append(button('检测内嵌字幕', () => { if (active(s))
                 void metadata(s).catch(() => { }); }));
     }
     function renderExternal(s, sub, sh) {

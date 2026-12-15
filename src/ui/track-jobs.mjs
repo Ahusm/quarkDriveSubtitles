@@ -8,11 +8,11 @@ import { runtimeState } from '../browser/runtime.mjs';
         const tools=sh.querySelector('[data-tools-entry]');if(tools)tools.textContent=job?`字幕工具（${job.percent??0}%） ›`:'字幕工具 ›';
         const entry=sh.querySelector('[data-export-entry]');if(entry)entry.textContent=exportEntryLabel(job);
         const cacheEntry=sh.querySelector('[data-cache-entry]');if(cacheEntry)cacheEntry.textContent=cacheEntryLabel(job);
-        const cacheIndicator=sh.querySelector('[data-cache-status]');if(cacheIndicator){cacheIndicator.textContent=job?job.label:root.cacheResult||'选择需要预缓存的内嵌字幕';cacheIndicator.title=cacheIndicator.textContent;}
+        const cacheIndicator=sh.querySelector('[data-cache-status]');if(cacheIndicator){cacheIndicator.textContent=job?job.label:root.cacheResult||'';cacheIndicator.title=cacheIndicator.textContent;}
         const cacheCancel=sh.querySelector('[data-cache-cancel]');if(cacheCancel)cacheCancel.hidden=job?.kind!=='cache'||job.ac.signal.aborted;
         for(const row of sh.querySelectorAll('[data-cache-action]'))row.disabled=!!job||row.dataset.supported!=='true';
         const indicator=sh.querySelector('[data-export-status]');
-        if (indicator) { indicator.textContent=job ? job.label : root.exportResult || '选择内嵌字幕轨道'; indicator.title=indicator.textContent; }
+        if (indicator) { indicator.textContent=job ? job.label : root.exportResult || ''; indicator.title=indicator.textContent; }
         const cancel=sh.querySelector('[data-export-cancel]'); if(cancel) cancel.hidden=!job || job.kind==='cache' || job.ac.signal.aborted;
         const conversion=sh.querySelector('[data-export-conversion]');if(conversion)conversion.disabled=!!job;
         for(const row of sh.querySelectorAll('[data-export-track-id]')) row.disabled=!!job || row.dataset.supported!=='true';

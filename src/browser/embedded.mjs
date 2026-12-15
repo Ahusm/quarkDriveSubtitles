@@ -80,7 +80,7 @@ import { extract } from '../services/extraction.mjs';
                 }
             })().catch(e => { s.metaPromise = null; if (active(s)) {
                 s.metaError = e.message;
-                status(s, `内嵌字幕检测失败：${e.message}（可手动重试）`);
+                status(s, `内嵌字幕检测失败：${e.message}`);
                 if(['export','cache'].includes(viewState.menuPage))render();
             } throw e; });
         }
@@ -97,7 +97,7 @@ import { extract } from '../services/extraction.mjs';
         if (intent !== s.intent)
             return;
         const t = m.tracks.find(x => x.id === id);
-        assert(t && embeddedCodecSupported(t.codec), '此字幕格式暂不支持');
+        assert(t && embeddedCodecSupported(t.codec), '此字幕格式不支持');
         if (!s.indexes.has(id))
             s.indexes.set(id, indexTrack(m, t));
         try{activate(s, `embedded:${id}`, title(t), t.language);}finally{intent=s.intent;}
@@ -190,7 +190,7 @@ import { extract } from '../services/extraction.mjs';
             if (active(s) && s.job === job && !ac.signal.aborted) {
                 s.failedWindows ??= new Map();
                 s.failedWindows.set(failedWindow, e.message);
-                status(s, `字幕加载失败：${e.message}（可手动重试，已加载字幕保留）`);
+                status(s, `字幕加载失败：${e.message}`);
             }
         }
         finally {

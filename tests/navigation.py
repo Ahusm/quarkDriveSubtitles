@@ -12,15 +12,19 @@ with sync_playwright() as pw:
   def page(*labels):
    open_menu()
    for label in labels:btn(label).click()
+  def text_style():
+   bad=host.evaluate("""e=>{const sh=e.shadowRoot, selectors='.head,.group-label,.item-value,.range-unit,.track-cache-state,.cache-size,.setting-head button,.export-status,.dialog-status,.selected-file';return [...sh.querySelectorAll(selectors)].filter(x=>x.getClientRects().length&&x.textContent.trim()).map(x=>({text:x.textContent,color:getComputedStyle(x).color,size:parseFloat(getComputedStyle(x).fontSize)})).filter(x=>x.color!=='rgb(255, 255, 255)'||x.size<14)}""")
+   assert not bad,bad
+   assert host.locator('.parent small').count()==0
   def leave():
    p.mouse.move(2,2);panel.wait_for(state='hidden',timeout=2200)
    assert tr.get_attribute('aria-expanded')=='false'
   # Check EVERY menu page, including settings pages and flyouts; reopening
   # must always start at main and not restore the stale hidden panel.
   for labels in [('字幕设置 ›',),('字幕设置 ›','高级样式 ›'),('字幕设置 ›','存储与自动化 ›'),('字幕工具 ›',),('字幕工具 ›','导出字幕 ›'),('字幕工具 ›','预缓存字幕 ›')]:
-   page(*labels);assert panel.is_visible();leave();open_menu();assert content.get_attribute('data-page')=='main';leave()
+   page(*labels);assert panel.is_visible();text_style();leave();open_menu();assert content.get_attribute('data-page')=='main';leave()
   for kind in ['embedded','external','conversion']:
-   open_menu();host.locator(f'.parent[data-kind={kind}]').hover();host.locator('.sub').wait_for();leave()
+   open_menu();host.locator(f'.parent[data-kind={kind}]').hover();host.locator('.sub').wait_for();text_style();leave()
   page('字幕设置 ›','高级样式 ›');font=host.get_by_label('字幕字体',exact=True);font.select_option('mono');assert font.input_value()=='mono'
   slider=host.get_by_label('描边粗细',exact=True);slider.scroll_into_view_if_needed();r=slider.bounding_box();p.mouse.move(r['x']+r['width']*.3,r['y']+r['height']/2);p.mouse.down();p.mouse.move(2,2,steps=8);p.wait_for_timeout(1050);assert panel.is_visible(),'drag outside must not close editor';p.mouse.up();panel.wait_for(state='hidden',timeout=2000)
   page('字幕设置 ›','高级样式 ›');btn('‹ 高级样式').click();assert content.get_attribute('data-page')=='settings';btn('‹ 字幕设置').click();assert content.get_attribute('data-page')=='main';leave()

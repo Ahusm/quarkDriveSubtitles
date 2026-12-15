@@ -20,13 +20,13 @@ import { runtimeState } from '../browser/runtime.mjs';
             const item = runtimeState.host.shadowRoot.querySelector(`.parent[data-kind="${kind}"]`);
             if (!item)
                 continue;
-            const small = item.querySelector('small'), task = tasks.filter(t => t.kind === kind).at(-1);
+            const value = item.querySelector('.item-value'), task = tasks.filter(t => t.kind === kind).at(-1);
             if (!task) {
                 const failure = kind === 'embedded' ? (s.metaError || s.failedWindows?.size) : s.cloudRetry;
-                small.textContent = failure ? '加载失败 ›' : item.dataset.value ? item.dataset.value + ' ›' : '›';
+                value.textContent = failure ? '加载失败 ›' : item.dataset.value ? item.dataset.value + ' ›' : '›';
                 item.removeAttribute('data-loading');
                 if (failure)
-                    item.title = '加载失败，可在二级菜单重试';
+                    item.title = '加载失败 · 重试';
                 else
                     item.removeAttribute('title');
                 continue;
@@ -35,7 +35,7 @@ import { runtimeState } from '../browser/runtime.mjs';
             const segment = task.label.match(/（(\d+\/\d+) 段）/);
             const stage = task.label.includes('索引') ? '检测' : '加载';
             const retry = [...task.retries?.values() || []].sort((a, b) => b.attempt - a.attempt)[0];
-            small.textContent = retry ? `重试 ${retry.attempt}/${retry.max}${known ? ' ' + pct + '%' : ''} ›` : (segment ? segment[1] + ' ' : stage + ' ') + (known ? pct + '%' : '中…') + ' ›';
+            value.textContent = retry ? `重试 ${retry.attempt}/${retry.max}${known ? ' ' + pct + '%' : ''} ›` : (segment ? segment[1] + ' ' : stage + ' ') + (known ? pct + '%' : '中…') + ' ›';
             item.dataset.loading = 'true';
             item.title = task.label + (known ? ` ${pct}%` : '') + (retry ? ` · ${retry.message}，重试 ${retry.attempt}/${retry.max}` : '');
         }

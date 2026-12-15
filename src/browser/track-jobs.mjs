@@ -28,7 +28,7 @@ import { exportStatus } from '../ui/track-jobs.mjs';
         try {
             const fence=await diskFence();check();
             const m=await metadata(root);check();
-            const t=m.tracks.find(x=>x.id===id);assert(embeddedCodecSupported(t?.codec),'此字幕格式暂不支持导出');
+            const t=m.tracks.find(x=>x.id===id);assert(embeddedCodecSupported(t?.codec),'此字幕格式不支持导出');
             if(!root.indexes.has(id))root.indexes.set(id,indexTrack(m,t));
             let name=root.fileInfo?.file_name;
             if(!caching && !name && validFid(root.fid)) {
@@ -51,7 +51,7 @@ import { exportStatus } from '../ui/track-jobs.mjs';
             const cache=root.raw.get(id);
             if(!cache)root.raw.set(id,result.raw);
             else for(const [k,v] of result.raw)if(!cache.has(k))cache.set(k,v);
-            if(caching){root.cacheResult= root.diskAsset&&persisted&&cacheEpoch===diskEpoch?'预缓存完成 · 持久化状态以轨道检测为准':'预缓存完成 · 仅保证本次会话内存可用';return;}
+            if(caching){root.cacheResult= root.diskAsset&&persisted&&cacheEpoch===diskEpoch?'预缓存完成':'预缓存完成 · 内存缓存';return;}
             job.percent=100;job.label='正在保存 · 100%';exportStatus(root);
             const filename=exportFilename(name||`video-${root.fid||'subtitle'}`,t);
             saveSrtFile(result.text,job.conversion==='original'?filename:filename.replace(/\.srt$/,job.conversion==='simplified'?'.zh-CN.srt':'.zh-TW.srt'));
