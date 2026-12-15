@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         夸克网盘网页字幕增强
 // @namespace    local.quark.drive.subtitles
-// @version      0.3.1
-// @description  原播放器内嵌 tx3g 字幕、外挂字幕、网盘字幕选择、同目录匹配、双字幕及高级样式
+// @version      0.3.2
+// @description  原播放器内嵌 tx3g 字幕、外挂字幕、网盘字幕选择、同目录匹配、双字幕、高级样式及 SRT 导出
 // @match        https://pan.quark.cn/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_registerMenuCommand
@@ -215,6 +215,17 @@
             const entries = await idbReq(cat.getAll());
             if (epoch !== diskEpoch)
                 return false;
+            // Playback and export may write the same raw window concurrently.
+            // Preserve both sets in the same transaction; do not merge expired entries.
+            if (Array.isArray(value) && /:track:\d+:window:\d+$/.test(key) && entries.some(e=>e.key===key && Date.now()-e.at<=DISK_TTL)) {
+                const prior=await idbReq(data.get(key));
+                if (Array.isArray(prior)) {
+                    const merged=new Map(prior.filter(e=>Array.isArray(e)&&e.length===2&&typeof e[0]==='string'&&typeof e[1]==='string'));
+                    for(const [k,v] of value)merged.set(k,v);
+                    value=[...merged];bytes=new TextEncoder().encode(JSON.stringify(value)).length+256;
+                }
+            }
+            if (epoch !== diskEpoch || bytes>DISK_LIMIT) return false;
             let used = bytes;
             const keep = [];
             for (const e of entries) {
@@ -692,6 +703,117 @@
         });
         return result(list);
     }
+    // ---- 04b. Full-track SRT export (raw timeline, independent of playback) ----
+    const MAX_EXPORT = 32 * MiB;
+    function srtTime(ms) {
+        const pad = (n, len=2) => String(n).padStart(len,'0');
+        return `${pad(Math.floor(ms/3600000))}:${pad(Math.floor(ms/60000)%60)}:${pad(Math.floor(ms/1000)%60)},${pad(ms%1000,3)}`;
+    }
+    function srtBlock(cue, number) {
+        const text = String(cue.text ?? '').replace(/\r\n?/g,'\n').replace(/\0/g,'').split('\n').filter(line=>line.trim()).join('\r\n').trim();
+        if (!text || !Number.isFinite(cue.start) || !Number.isFinite(cue.end) || cue.end <= Math.max(0,cue.start)) return '';
+        const start = Math.max(0,Math.round(cue.start*1000)), end = Math.max(start+1,Math.round(cue.end*1000));
+        assert(Number.isSafeInteger(start) && Number.isSafeInteger(end),'字幕时间超出范围');
+        return `${number}\r\n${srtTime(start)} --> ${srtTime(end)}\r\n${text}\r\n\r\n`;
+    }
+    function exportFilename(videoName, track) {
+        const clean = x => String(x || '').replace(/[<>:"/\\|?*\x00-\x1f\x7f]/g,'_').replace(/[. ]+$/g,'').trim();
+        const limitBytes=(value,max)=>{let out='',bytes=0;const encoder=new TextEncoder();for(const ch of value){const n=encoder.encode(ch).length;if(bytes+n>max)break;bytes+=n;out+=ch;}return out.replace(/[. ]+$/g,'');};
+        let base = limitBytes(clean(String(videoName || 'video').replace(/\.[a-z0-9]{1,8}$/i,'')),140) || 'video';
+        if(/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(base))base='_'+base;
+        const language = limitBytes(clean(track.extendedLanguage || track.language || 'und'),24)||'und';
+        const name = limitBytes(clean(track.name),56);
+        // Keep the track ID even if multiple tracks have identical language/name.
+        return `${base}.${language}${name ? '.'+name : ''}.track-${track.id}.srt`;
+    }
+    // Export is throughput-oriented: coalesce nearby samples without downloading
+    // whole video chunks. Keep the extra-byte budget bounded per 8-window batch.
+    function exportRanges(list) {
+        const unique=[...new Map(list.map(x=>[sampleKey(x),x])).values()].sort((a,b)=>a.offset-b.offset);
+        const out=[];let extra=0;
+        for(const x of unique) {
+            assert(x.size<=65536,'字幕样本过大');
+            const end=x.offset+x.size-1,g=out.at(-1),gap=g?Math.max(0,x.offset-g.end-1):0;
+            if(g&&gap<=65536&&g.extra+gap<=131072&&extra+gap<=2*MiB&&Math.max(g.end,end)-g.start+1<=262144) {
+                g.end=Math.max(g.end,end);g.samples.push(x);g.extra+=gap;extra+=gap;
+            } else out.push({start:x.offset,end,samples:[x],extra:0});
+        }
+        return out;
+    }
+    function exportText(text, mode) {
+        if(mode==='original'||!/\p{Script=Han}/u.test(text))return text;
+        // Unlike playback, an explicitly requested export conversion must not
+        // silently produce an unconverted file when OpenCC is unavailable.
+        let converter=chineseConverters.get(mode);
+        if(!converter) {
+            const lib=typeof OpenCC!=='undefined'?OpenCC:globalThis.OpenCC;
+            assert(typeof lib?.Converter==='function','OpenCC.js 未加载，无法转换，请重试或选择原始字幕');
+            converter=lib.Converter(mode==='simplified'?{from:'t',to:'cn'}:{from:'cn',to:'t'});
+            assert(typeof converter==='function','OpenCC.js 转换器初始化失败');
+            chineseConverters.set(mode,converter);
+        }
+        return converter(text);
+    }
+    async function collectSrt(source, index, options={}) {
+        const {playbackCache,getWindow=async()=>null,putWindow=async()=>{},valid=()=>true,onProgress=()=>{},conversion='original'}=options;
+        assert(conversionModes.includes(conversion),'不支持的导出繁简转换模式');
+        const check=()=>assert(!source.signal?.aborted&&valid(),'导出已取消或播放源已变化');
+        const ordered=index.filter(x=>Number.isFinite(x.start)&&Number.isFinite(x.end)&&x.end>Math.max(0,x.start)).sort((a,b)=>a.start-b.start||a.end-b.end||a.offset-b.offset);
+        const windows=new Map(),allKeys=new Set();let references=0;
+        // Every intersecting playback window receives the raw sample, including
+        // long cues with no start inside that window. SRT serialization is once
+        // per presentation cue (including valid edit-list duplicates).
+        for(const x of ordered) {
+            allKeys.add(sampleKey(x));
+            const first=Math.max(0,Math.floor(x.start/WINDOW)),last=Math.max(first,Math.ceil(x.end/WINDOW)-1);
+            assert(Number.isSafeInteger(last)&&last-first<10000,'字幕时间跨度异常');
+            for(let n=first;n<=last;n++) {
+                assert(++references<=2000000,'字幕索引超过导出安全限制');
+                if(!windows.has(n))windows.set(n,[]);windows.get(n).push(x);
+            }
+        }
+        assert(allKeys.size,'该轨道没有可导出的文本字幕');
+        const ids=[...windows.keys()].sort((a,b)=>a-b),raw=new Map(),encoder=new TextEncoder();
+        const progress=()=>onProgress(raw.size,allKeys.size);
+        progress();
+        for(let i=0;i<ids.length;i+=8) {
+            check();const batch=ids.slice(i,i+8),savedKeys=new Map();
+            await Promise.all(batch.map(async n=>{
+                const entries=windows.get(n),saved=await getWindow(n);check();
+                const disk=new Map();mergeWindow(entries,n,disk,saved);savedKeys.set(n,disk.size);
+                for(const x of entries) {
+                    const k=sampleKey(x);
+                    if(!raw.has(k)) {
+                        if(playbackCache?.has(k))raw.set(k,playbackCache.get(k));
+                        else if(disk.has(k))raw.set(k,disk.get(k));
+                    }
+                }
+            }));
+            check();progress();
+            const missing=batch.flatMap(n=>windows.get(n)).filter(x=>!raw.has(sampleKey(x)));
+            await pool(exportRanges(missing),6,async g=>{
+                check();const a=await readRange(source,g.start,g.end,valid);check();
+                for(const x of g.samples)raw.set(sampleKey(x),decode(a.subarray(x.offset-g.start,x.offset-g.start+x.size)));
+                progress();
+            });
+            check();
+            await Promise.all(batch.map(async n=>{
+                const entries=windowEntries(windows.get(n),n,raw);
+                if(entries.length>savedKeys.get(n))await putWindow(n,entries);
+            }));
+            check();
+        }
+        const parts=[];let count=0,bytes=0;
+        for(const x of ordered) {
+            check();const text=raw.get(sampleKey(x));
+            const part=srtBlock({...x,text:exportText(text??'',conversion)},count+1);
+            if(!part)continue;
+            bytes+=encoder.encode(part).length;assert(bytes<=MAX_EXPORT,'导出字幕超过 32 MiB 限制');
+            parts.push(part);count++;
+        }
+        check();assert(count>0,'该轨道没有可导出的文本字幕');progress();
+        return {text:parts.join(''),count,bytes,raw};
+    }
     // ---- 05. External subtitle formats ----
     function decodeFile(a, encoding = 'auto') {
         if (encoding !== 'auto')
@@ -997,7 +1119,7 @@
     }
     // Node test harness imports the exact shipped implementation, not a copy.
     if (typeof module === 'object' && module.exports) {
-        module.exports = { normalizeStyle, readStyle, captionShadow, captionCss, measureFont, directorySubtitles, listSubtitleFolder, autoMatches, automaticAllowed, readChoices, saveChoice, matchPreference, trackIdentity, validChoice, diskOpen, diskGet, diskPut, diskDrop, diskStats, diskClear, assetKey, windowKey, windowEntries, mergeWindow, convertChinese, cueText, trackDescription, request, readRange, readMoov, parseMetadata, compactMoov, packMoov, unpackMoov, storeMoov, indexTrack, extract, decode, decodeFile, parseExternal, pool, ranges, matching, listFolder, cloudFile };
+        module.exports = { exportRanges, collectSrt, srtTime, srtBlock, exportFilename, normalizeStyle, readStyle, captionShadow, captionCss, measureFont, directorySubtitles, listSubtitleFolder, autoMatches, automaticAllowed, readChoices, saveChoice, matchPreference, trackIdentity, validChoice, diskOpen, diskGet, diskPut, diskDrop, diskStats, diskClear, assetKey, windowKey, windowEntries, mergeWindow, convertChinese, cueText, trackDescription, request, readRange, readMoov, parseMetadata, compactMoov, packMoov, unpackMoov, storeMoov, indexTrack, extract, decode, decodeFile, parseExternal, pool, ranges, matching, listFolder, cloudFile };
         return;
     }
     // ---- 09. Browser controller and lifecycle ----
@@ -1490,6 +1612,64 @@
             }
         }
     }
+    // Export belongs to the root playback session, not a selected subtitle slot.
+    function exportEntryLabel(job) { return job?`导出字幕（${job.percent??0}%） ›`:'导出字幕 ›'; }
+    function exportStatus(root) {
+        if (!root || session!==root || !host) return;
+        const job=root.exportJob, sh=host.shadowRoot;
+        const entry=sh.querySelector('[data-export-entry]');if(entry)entry.textContent=exportEntryLabel(job);
+        const indicator=sh.querySelector('[data-export-status]');
+        if (indicator) { indicator.textContent=job ? job.label : root.exportResult || '选择内嵌字幕轨道'; indicator.title=indicator.textContent; }
+        const cancel=sh.querySelector('[data-export-cancel]'); if(cancel) cancel.disabled=!job || job.ac.signal.aborted;
+        const conversion=sh.querySelector('[data-export-conversion]');if(conversion)conversion.disabled=!!job;
+        for(const row of sh.querySelectorAll('[data-export-track-id]')) row.disabled=!!job || row.dataset.supported!=='true';
+    }
+    function saveSrtFile(text, name) {
+        const url=URL.createObjectURL(new Blob(['\uFEFF',text],{type:'application/x-subrip;charset=utf-8'}));
+        const a=document.createElement('a');a.href=url;a.download=name;a.hidden=true;
+        try { document.body.append(a);a.click(); } finally { a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000); }
+    }
+    async function exportEmbedded(s,id) {
+        const root=rootSession(s);
+        if(!active(root)||root.exportJob)return;
+        const ac=new AbortController(), job={ac,label:'正在读取字幕索引…',percent:0,conversion:root.exportConversion||'original'};
+        root.exportJob=job;root.exportResult='';exportStatus(root);
+        const valid=()=>active(root)&&root.exportJob===job&&!ac.signal.aborted;
+        const check=()=>assert(valid(),'导出已取消或播放源已变化');
+        try {
+            const m=await metadata(root);check();
+            const t=m.tracks.find(x=>x.id===id);assert(t?.codec==='tx3g','此字幕格式暂不支持导出');
+            if(!root.indexes.has(id))root.indexes.set(id,indexTrack(m,t));
+            let name=root.fileInfo?.file_name;
+            if(!name && validFid(root.fid)) {
+                try { name=(await api('/file/info',{fid:root.fid,_fetch_full_path:0},ac.signal)).data?.file_name; }catch{} check();
+            }
+            let lastPercent=-1, retrying=new Map();
+            const show=(done,total)=>{if(!valid())return;const pct=total?Math.min(99,Math.floor(done/total*100)):0;
+                if(pct!==lastPercent||retrying.size){lastPercent=pct;job.percent=pct;job.label=retrying.size?`导出重试中 · ${pct}%`:`正在导出 · ${pct}%`;exportStatus(root);}};
+            const key=n=>root.diskAsset&&root.diskEpoch===diskEpoch?windowKey(root.diskAsset,id,n):null;
+            const result=await collectSrt({url:root.url,signal:ac.signal,version:root.mediaVersion,onRetry:(rid,event)=>{if(event)retrying.set(rid,event);else retrying.delete(rid);lastPercent=-1;show(job.done||0,job.total||1);}},root.indexes.get(id),{
+                playbackCache:root.raw.get(id),valid,conversion:job.conversion,
+                getWindow:async n=>{const k=key(n);return k?diskGet(k):null;},
+                putWindow:async(n,entries)=>{const k=key(n);if(k&&valid())await diskPut(k,entries,new TextEncoder().encode(JSON.stringify(entries)).length+256,root.diskEpoch);},
+                onProgress:(done,total)=>{job.done=done;job.total=total;show(done,total);}
+            });
+            check();
+            // Publish raw samples only after a successful full export, retaining
+            // the same Map object if playback is currently using the track.
+            let cache=root.raw.get(id);if(!cache){cache=new Map();root.raw.set(id,cache);}
+            for(const [k,v] of result.raw)if(!cache.has(k))cache.set(k,v);
+            job.percent=100;job.label='正在保存 · 100%';exportStatus(root);
+            const filename=exportFilename(name||`video-${root.fid||'subtitle'}`,t);
+            saveSrtFile(result.text,job.conversion==='original'?filename:filename.replace(/\.srt$/,job.conversion==='simplified'?'.zh-CN.srt':'.zh-TW.srt'));
+            root.exportResult=`已导出 ${result.count} 条字幕`;
+        } catch(e) {
+            if(session===root)root.exportResult=ac.signal.aborted?'导出已取消':`导出失败：${e.message}`;
+        } finally {
+            if(root.exportJob===job)root.exportJob=null;
+            exportStatus(root);
+        }
+    }
     function retryWindow(s) { if (!active(s) || !s.selection?.startsWith('embedded:'))
         return; s.failedWindows?.clear(); status(s, '正在重试字幕加载…'); if (s.task) {
         s.queued = true;
@@ -1766,6 +1946,7 @@
         }
         dispose() {
             this.life.abort();
+            this.exportJob?.ac.abort();
             this.localImport?.abort();
             cancelAuto(this);
             this.browseJob?.abort();
@@ -1977,7 +2158,7 @@
     // Their height can change (including after a switch or a reset), putting
     // a stationary pointer outside the new rectangle. Native select/color
     // pickers can also move focus outside the card while editing.
-    function isSettingsPage() { return menuPage === 'settings' || menuPage === 'advanced'; }
+    function isSettingsPage() { return menuPage === 'settings' || menuPage === 'advanced' || menuPage === 'export'; }
     function scheduleHoverClose() {
         clearTimeout(closeTimer);
         if (!open || cloudOpen || isSettingsPage()) return;
@@ -2084,6 +2265,11 @@
     .seg{display:flex;background:#222;border-radius:7px;padding:2px}
     .seg button,.smallbtn{background:transparent;border:0;padding:6px 9px;border-radius:5px}
     .seg button[aria-pressed=true],.smallbtn:hover{background:#444}
+    .export-status{min-height:29px;padding:5px 10px;color:#fff;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+    .export-list{max-height:min(390px,48vh);overflow:auto;overscroll-behavior:contain;scrollbar-width:none}
+    .export-list::-webkit-scrollbar{display:none}
+    .export-list .item{min-height:39px}
+    .setting-head [data-export-cancel]:disabled{opacity:.35;cursor:default}
     .settings.cache-row{gap:8px}
     .cache-row>span{flex:none;white-space:nowrap}
     .cache-controls{display:flex;align-items:center;justify-content:flex-end;gap:8px;min-width:0}
@@ -2333,7 +2519,27 @@
         parent('内嵌字幕', 'embedded', current ? title(current) : '');
         parent('外挂字幕', 'external', ext?.name || '');
         parent('繁简转换', 'conversion', ({ original: '原始字幕', simplified: '简体', traditional: '繁体' })[prefs.conversion]);
+        const exportEntry=button(exportEntryLabel(root.exportJob), () => { navigateSettings('export'); if(!root.meta&&!root.metaPromise)void metadata(root).catch(()=>{}); });exportEntry.dataset.exportEntry='true';p.append(exportEntry);
         p.append(node('div', 'sep'), button('字幕设置 ›', () => navigateSettings('settings')), button(root.dualEnabled ? (s.owner?'关闭副字幕':'关闭主字幕') : '关闭字幕', () => closeByUser(s), !s.selection));
+    }
+    function renderExport(root,p) {
+        const head=node('div','setting-head'), back=button('‹ 导出字幕',()=>navigateSettings('main'));
+        const cancel=button('取消导出',()=>{root.exportJob?.ac.abort();exportStatus(root);});cancel.dataset.exportCancel='true';
+        head.append(back,cancel);p.append(head);
+        const row=node('div','settings'),mode=node('select');mode.dataset.exportConversion='true';mode.setAttribute('aria-label','导出繁简转换');
+        for(const [value,label] of [['original','原始字幕'],['simplified','转换为简体'],['traditional','转换为繁体']]){const o=node('option','',label);o.value=value;mode.append(o);}
+        mode.value=root.exportConversion||'original';mode.onchange=()=>{root.exportConversion=mode.value;};row.append(node('span','','繁简转换'),mode);p.append(row);
+        const state=node('div','export-status');state.dataset.exportStatus='true';state.setAttribute('role','status');p.append(state);
+        const list=node('div','export-list');p.append(list);
+        if(root.meta) {
+            for(const t of root.meta.tracks) {
+                const role=root.selection===`embedded:${t.id}`?'（主字幕）':root.dualEnabled&&root.secondary.selection===`embedded:${t.id}`?'（副字幕）':'';
+                const b=button(title(t)+role+(t.codec!=='tx3g'?'（暂不支持）':''),()=>void exportEmbedded(root,t.id));
+                b.dataset.exportTrackId=t.id;b.dataset.supported=String(t.codec==='tx3g');b.title=title(t);list.append(b);
+            }
+            if(!root.meta.tracks.length)list.append(node('div','head','无内嵌字幕'));
+        } else list.append(button(root.metaPromise?'正在检测内嵌字幕…':'检测 / 重试内嵌字幕',()=>void metadata(root).catch(()=>{})));
+        exportStatus(root);
     }
     function renderEmbedded(s, sub) {
         if (s.meta) {
@@ -2409,13 +2615,15 @@
         }
         else if (!sub.classList.contains('leaving'))
             hideSub(sub, open && !panel.hidden);
-        p.classList.toggle('settings-page', menuPage === 'settings' || menuPage === 'advanced');
+        p.classList.toggle('settings-page', isSettingsPage());
         p.dataset.page = menuPage;
         sub.dataset.page = menuPage;
         if (menuPage === 'settings')
             renderSettings(s, p);
         else if (menuPage === 'advanced')
             renderAdvanced(s,p);
+        else if (menuPage === 'export')
+            renderExport(root,p);
         else
             renderMain(s, p);
         if (view)
