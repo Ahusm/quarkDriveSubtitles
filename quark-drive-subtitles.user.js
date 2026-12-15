@@ -1486,10 +1486,49 @@ function validateAssFontFiles(files){
     for(const f of files){if(!/\.(ttf|otf)$/i.test(f.name)||!Number.isSafeInteger(f.size)||f.size<=0||f.size>ASS_LOCAL_FONT_LIMIT)throw Error('仅支持不超过 8 MiB 的 TTF / OTF 字体');total+=f.size;}
     if(total>ASS_LOCAL_TOTAL_LIMIT)throw Error('字体总大小不能超过 16 MiB');
 }
+function normalizeAssFontName(value){return value.trim().replace(/^@/,'').normalize('NFKC').toLowerCase();}
+// Read Unicode/Windows SFNT name records only. Legacy encodings, actual
+// glyph coverage and fontconfig matching are not inferred from these names.
+function assFontNames(bytes){
+    const {v,tables}=assFontTable(bytes),{offset,size}=tables.get(0x6e616d65),names=new Set();
+    if(size<6)return [];
+    const count=v.getUint16(offset+2),base=v.getUint16(offset+4);
+    if(count>4096||6+count*12>size||base<6+count*12||base>size)return [];
+    const decoder=new TextDecoder('utf-16be');
+    for(let i=0;i<count&&names.size<128;i++){
+        const p=offset+6+i*12,platform=v.getUint16(p),id=v.getUint16(p+6),len=v.getUint16(p+8),start=base+v.getUint16(p+10);
+        if(![0,3].includes(platform)||![1,4,6,16,21].includes(id)||!len||len%2||len>512||start>size||len>size-start)continue;
+        const name=normalizeAssFontName(decoder.decode(bytes.subarray(offset+start,offset+start+len)));
+        if(name&&!/[\u0000-\u001f\ufffd]/.test(name))names.add(name);
+    }
+    return [...names];
+}
+function assDeclaredFonts(text){
+    const names=new Set();let section='',font=-1,fields=0,truncated=false;
+    const add=value=>{const name=normalizeAssFontName(value);if(!name||name.length>256)return;if(names.size<128)names.add(name);else if(!names.has(name))truncated=true;};
+    for(const line of text.split(/\r\n|\r|\n/)){
+        const header=/^\s*\[([^\]]+)\]/.exec(line);
+        if(header){section=header[1].trim().toLowerCase();font=-1;fields=0;continue;}
+        const format=/^\s*Format\s*:\s*(.*)$/i.exec(line);
+        if(format){const cols=format[1].split(',').map(x=>x.trim().toLowerCase());if(/^v4\+? styles$/.test(section))font=cols.indexOf('fontname');if(section==='events')fields=cols.at(-1)==='text'?cols.length:0;continue;}
+        if(font>=0&&/^\s*Style\s*:/i.test(line)){const value=line.slice(line.indexOf(':')+1).split(',',font+1)[font];if(value!==undefined)add(value);}
+        if(section==='events'&&fields&&/^\s*Dialogue\s*:/i.test(line)){
+            let start=line.indexOf(':')+1;
+            for(let i=1;i<fields;i++){const comma=line.indexOf(',',start);if(comma<0){start=-1;break;}start=comma+1;}
+            if(start<0)continue;
+            for(const block of line.slice(start).matchAll(/\{[^}]*\}/g))for(const m of block[0].matchAll(/\\fn([^\\{}()]*)/gi))add(m[1]);
+        }
+    }
+    return {names:[...names],truncated};
+}
+function assFontReport(text,localNames){
+    const declared=assDeclaredFonts(text),known=new Set(['noto sans cjk sc',...localNames]);
+    return {unknown:declared.names.filter(name=>!known.has(name)),matched:declared.names.filter(name=>known.has(name)),truncated:declared.truncated};
+}
     // Module: test-api.mjs
     // Node test harness imports the exact shipped implementation, not a copy.
     if (typeof module === 'object' && module.exports) {
-        module.exports = { assFontTable, validateAssFontFiles, coverageKeys, coverageLabel, trackCoverage, preloadWindows, createRangeScheduler, diskFence, diskScopes, diskDeleteScope, diskCoverage, registerTimeline, timelineWindow, scaleAssDocument, normalizeAssScale, convertAssDocument, exportRanges, collectSrt, collectTrackSamples, srtTime, srtBlock, exportFilename, normalizeStyle, readStyle, captionShadow, captionCss, measureFont, directorySubtitles, listSubtitleFolder, autoMatches, automaticAllowed, readChoices, saveChoice, matchPreference, trackIdentity, validChoice, diskOpen, diskGet, diskPut, diskDrop, diskStats, diskClear, assetKey, windowKey, windowEntries, mergeWindow, convertChinese, cueText, trackDescription, request, readRange, readMoov, parseMetadata, compactMoov, packMoov, unpackMoov, storeMoov, indexTrack, extract, decode, decodeFile, parseExternal, pool, ranges, matching, listFolder, cloudFile };
+        module.exports = { assFontTable, validateAssFontFiles, assFontNames, assDeclaredFonts, assFontReport, coverageKeys, coverageLabel, trackCoverage, preloadWindows, createRangeScheduler, diskFence, diskScopes, diskDeleteScope, diskCoverage, registerTimeline, timelineWindow, scaleAssDocument, normalizeAssScale, convertAssDocument, exportRanges, collectSrt, collectTrackSamples, srtTime, srtBlock, exportFilename, normalizeStyle, readStyle, captionShadow, captionCss, measureFont, directorySubtitles, listSubtitleFolder, autoMatches, automaticAllowed, readChoices, saveChoice, matchPreference, trackIdentity, validChoice, diskOpen, diskGet, diskPut, diskDrop, diskStats, diskClear, assetKey, windowKey, windowEntries, mergeWindow, convertChinese, cueText, trackDescription, request, readRange, readMoov, parseMetadata, compactMoov, packMoov, unpackMoov, storeMoov, indexTrack, extract, decode, decodeFile, parseExternal, pool, ranges, matching, listFolder, cloudFile };
         return;
     }
     // Module: browser/bootstrap.mjs
@@ -1839,8 +1878,8 @@ function validateAssFontFiles(files){
             for(const file of files){
                 const bytes=new Uint8Array(await file.arrayBuffer());
                 if(epoch!==assFontEpoch)throw cancelled();
-                assFontTable(bytes);
-                next.push({url:URL.createObjectURL(new Blob([bytes],{type:'application/octet-stream'}))});
+                const names=assFontNames(bytes);
+                next.push({names,url:URL.createObjectURL(new Blob([bytes],{type:'application/octet-stream'}))});
             }
             if(epoch!==assFontEpoch)throw cancelled();
         }catch(e){for(const f of next)URL.revokeObjectURL(f.url);throw e;}
@@ -1863,7 +1902,11 @@ function validateAssFontFiles(files){
         const why=assBlockReason(s);
         if(why)return {short:why,detail:why};
         if(s.assFailure)return {short:'特效加载失败 · 已回退',detail:s.assFailure};
-        if(s.assRender?.ready)return {short:'特效引擎已就绪',detail:'Worker 已报告就绪；繁简模式：'+s.assRender.mode+'；字号：'+s.assRender.scale+'%；是否实际显示特效需观察视频画面。'};
+        if(s.assRender?.ready){
+            const a=s.assRender,report=a.fontReport,unknown=report?.unknown||[];
+            const fontDetail=report?`；声明字体名称匹配 ${report.matched.length} 项，未确认 ${unknown.length} 项${report.truncated?'（已截断）':''}${unknown.length?'：'+unknown.slice(0,8).join('、'):''}。未确认名称可能由引擎回退；名称匹配不保证实际字形或渲染。`:'';
+            return {short:unknown.length?'特效就绪 · 字体待确认 '+unknown.length:'特效引擎已就绪',detail:'Worker 已报告就绪；繁简模式：'+a.mode+'；字号：'+a.scale+'%'+fontDetail};
+        }
         return {short:'特效加载中…',detail:s.assRender?.stage||assAssetStage};
     }
     function updateAssSettingsAvailability(){
@@ -1992,6 +2035,7 @@ function validateAssFontFiles(files){
             if(!valid())return;
             a.stage='处理 ASS 字幕正文';updateAssStatus();
             const content=scaleAssDocument(convertAssDocument(s.assText,a.mode),a.scale);
+            a.fontReport=assFontReport(s.assText,assLocalFonts.flatMap(f=>f.names));
             if(!valid())return;
             a.stage='创建 Worker / 初始化 libass';updateAssStatus();
             const layer=document.createElement('div'),canvas=document.createElement('canvas');

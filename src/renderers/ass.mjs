@@ -1,4 +1,4 @@
-import { assFontTable, validateAssFontFiles } from '../core/ass-fonts.mjs';
+import { assFontNames, assFontReport, validateAssFontFiles } from '../core/ass-fonts.mjs';
 import { MiB, assert, cancelled, log } from '../core/transport.mjs';
 import { createIdbConnection, idbReq, runIdbTransaction } from '../storage/idb.mjs';
 import { active, rootSession, selectedSlot } from '../browser/session-utils.mjs';
@@ -138,8 +138,8 @@ import { convertAssDocument, scaleAssDocument } from '../core/conversion.mjs';
             for(const file of files){
                 const bytes=new Uint8Array(await file.arrayBuffer());
                 if(epoch!==assFontEpoch)throw cancelled();
-                assFontTable(bytes);
-                next.push({url:URL.createObjectURL(new Blob([bytes],{type:'application/octet-stream'}))});
+                const names=assFontNames(bytes);
+                next.push({names,url:URL.createObjectURL(new Blob([bytes],{type:'application/octet-stream'}))});
             }
             if(epoch!==assFontEpoch)throw cancelled();
         }catch(e){for(const f of next)URL.revokeObjectURL(f.url);throw e;}
@@ -162,7 +162,11 @@ import { convertAssDocument, scaleAssDocument } from '../core/conversion.mjs';
         const why=assBlockReason(s);
         if(why)return {short:why,detail:why};
         if(s.assFailure)return {short:'特效加载失败 · 已回退',detail:s.assFailure};
-        if(s.assRender?.ready)return {short:'特效引擎已就绪',detail:'Worker 已报告就绪；繁简模式：'+s.assRender.mode+'；字号：'+s.assRender.scale+'%；是否实际显示特效需观察视频画面。'};
+        if(s.assRender?.ready){
+            const a=s.assRender,report=a.fontReport,unknown=report?.unknown||[];
+            const fontDetail=report?`；声明字体名称匹配 ${report.matched.length} 项，未确认 ${unknown.length} 项${report.truncated?'（已截断）':''}${unknown.length?'：'+unknown.slice(0,8).join('、'):''}。未确认名称可能由引擎回退；名称匹配不保证实际字形或渲染。`:'';
+            return {short:unknown.length?'特效就绪 · 字体待确认 '+unknown.length:'特效引擎已就绪',detail:'Worker 已报告就绪；繁简模式：'+a.mode+'；字号：'+a.scale+'%'+fontDetail};
+        }
         return {short:'特效加载中…',detail:s.assRender?.stage||assAssetStage};
     }
     function updateAssSettingsAvailability(){
@@ -291,6 +295,7 @@ import { convertAssDocument, scaleAssDocument } from '../core/conversion.mjs';
             if(!valid())return;
             a.stage='处理 ASS 字幕正文';updateAssStatus();
             const content=scaleAssDocument(convertAssDocument(s.assText,a.mode),a.scale);
+            a.fontReport=assFontReport(s.assText,assLocalFonts.flatMap(f=>f.names));
             if(!valid())return;
             a.stage='创建 Worker / 初始化 libass';updateAssStatus();
             const layer=document.createElement('div'),canvas=document.createElement('canvas');

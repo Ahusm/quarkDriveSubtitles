@@ -4,3 +4,8 @@ assert.equal(n.assFontTable(font()).tables.size,3);
 const broken=font();broken.writeUInt32BE(9999,20);assert.throws(()=>n.assFontTable(broken));assert.throws(()=>n.assFontTable(Buffer.from('fake')));
 n.validateAssFontFiles([{name:'test.ttf',size:100}]);assert.throws(()=>n.validateAssFontFiles([{name:'test.exe',size:100}]));assert.throws(()=>n.validateAssFontFiles(Array.from({length:5},()=>({name:'test.ttf',size:1}))));assert.throws(()=>n.validateAssFontFiles(Array.from({length:3},()=>({name:'test.otf',size:8*1024*1024}))));
 console.log('PASS: local SFNT font structure and size/count bounds');
+const named=Buffer.alloc(128);font().copy(named);named.writeUInt32BE(60,20);named.writeUInt32BE(40,24);named.writeUInt32BE(100,36);named.writeUInt32BE(101,52);named.writeUInt16BE(1,62);named.writeUInt16BE(18,64);named.writeUInt16BE(3,66);named.writeUInt16BE(1,72);named.writeUInt16BE(10,74);Buffer.from('Arial','utf16le').swap16().copy(named,78);
+assert.deepEqual(n.assFontNames(named),['arial']);
+const doc='[V4+ Styles]\nFormat: Name, Fontname, Fontsize\nStyle: Default, Arial,24\n[Events]\nFormat: Start, End, Text\nDialogue: 0,1,{\\fn@Noto Sans CJK SC}a{\\fnMissing Font}b, c{\\fn}d\nComment: 0,1,{\\fnIgnore}a';
+assert.deepEqual(n.assDeclaredFonts(doc),{names:['arial','noto sans cjk sc','missing font'],truncated:false});assert.deepEqual(n.assFontReport(doc,['arial']),{matched:['arial','noto sans cjk sc'],unknown:['missing font'],truncated:false});
+console.log('PASS: declared fonts and bounded SFNT Unicode names; unknown is not confirmed missing');
