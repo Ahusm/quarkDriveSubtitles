@@ -30,4 +30,19 @@ import { WINDOW } from './transport.mjs';
         if (Array.isArray(e) && e.length === 2 && allowed.has(e[0]) && typeof e[1] === 'string' && !raw.has(e[0]))
             raw.set(e[0], e[1]); }
 
-export { sampleKey, registerTimeline, timelineWindow, mergeWindow, windowEntries };
+    // Persistent window keys stay fixed. The demand horizon alone changes.
+    function preloadWindows(at, rate=1, latencyMs=1000, {paused=false, prime=false, duration=Infinity}={}) {
+        at=Math.max(0,Number.isFinite(at)?at:0);
+        const speed=Math.max(.25,Math.min(8,Math.abs(Number(rate)||1))), direction=rate<0?-1:1;
+        const win=Math.floor(at/WINDOW), desired=[win];
+        if(paused&&!prime)return desired;
+        const delay=Math.max(0,Math.min(15000,Number(latencyMs)||0))/1000;
+        const horizon=Math.min(2*WINDOW,Math.max(5,speed*(8+2*delay)));
+        const limit=Number.isFinite(duration)?Math.max(0,Math.ceil(duration/WINDOW)-1):Infinity;
+        const edge=direction<0?Math.floor(Math.max(0,at-horizon)/WINDOW):Math.floor((at+horizon)/WINDOW);
+        const count=Math.min(2,Math.max(prime?1:0,Math.abs(edge-win)));
+        for(let i=1;i<=count;i++){const n=win+i*direction;if(n>=0&&n<=limit)desired.push(n);}
+        return desired;
+    }
+
+export { preloadWindows, sampleKey, registerTimeline, timelineWindow, mergeWindow, windowEntries };

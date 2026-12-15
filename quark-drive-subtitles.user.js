@@ -471,6 +471,21 @@
         return; const allowed = new Set(timelineWindow(index,n*WINDOW,(n+1)*WINDOW).map(sampleKey)); for (const e of entries)
         if (Array.isArray(e) && e.length === 2 && allowed.has(e[0]) && typeof e[1] === 'string' && !raw.has(e[0]))
             raw.set(e[0], e[1]); }
+
+    // Persistent window keys stay fixed. The demand horizon alone changes.
+    function preloadWindows(at, rate=1, latencyMs=1000, {paused=false, prime=false, duration=Infinity}={}) {
+        at=Math.max(0,Number.isFinite(at)?at:0);
+        const speed=Math.max(.25,Math.min(8,Math.abs(Number(rate)||1))), direction=rate<0?-1:1;
+        const win=Math.floor(at/WINDOW), desired=[win];
+        if(paused&&!prime)return desired;
+        const delay=Math.max(0,Math.min(15000,Number(latencyMs)||0))/1000;
+        const horizon=Math.min(2*WINDOW,Math.max(5,speed*(8+2*delay)));
+        const limit=Number.isFinite(duration)?Math.max(0,Math.ceil(duration/WINDOW)-1):Infinity;
+        const edge=direction<0?Math.floor(Math.max(0,at-horizon)/WINDOW):Math.floor((at+horizon)/WINDOW);
+        const count=Math.min(2,Math.max(prime?1:0,Math.abs(edge-win)));
+        for(let i=1;i<=count;i++){const n=win+i*direction;if(n>=0&&n<=limit)desired.push(n);}
+        return desired;
+    }
     // Module: core/cache-coverage.mjs
     // Count unique raw samples, not cues/windows or bytes. An empty decoded
     // sample is a valid cache hit and edit-list duplicates count only once.
@@ -861,7 +876,7 @@
     // ---- 04. Range extraction and scheduling ----
     function priority(s, at) { return s.start <= at && s.end > at ? 0 : s.start > at ? 1 + s.start - at : 1e9 + at - s.end; }
     async function extract(source, index, begin, end, cache, onProgress = () => { }, options = {}) {
-        const { at = begin, onBatch = () => { } } = options;
+        const { at = begin, onBatch = () => { }, onRangeTiming = () => {} } = options;
         const list = timelineWindow(index,begin,end), missing = list.filter(s => !cache.has(sampleKey(s)));
         const result = items => items.map(s => ({ start: s.start, end: s.end, text: cache.get(sampleKey(s)) })).filter(s => s.text?.trim());
         // The cached entries are available immediately. Keep edit-list duplicates
@@ -885,7 +900,9 @@
         let done = 0;
         onProgress(0, groups.length);
         await pool(groups, 4, async (g) => {
+            const started = performance.now();
             const a = await readRange(source, g.start, g.end), decoded = [];
+            onRangeTiming(performance.now()-started);
             for (const s of g.samples)
                 decoded.push([sampleKey(s), decode(a.subarray(s.offset - g.start, s.offset - g.start + s.size))]);
             for (const [k, text] of decoded)
@@ -1429,7 +1446,7 @@
     // Module: test-api.mjs
     // Node test harness imports the exact shipped implementation, not a copy.
     if (typeof module === 'object' && module.exports) {
-        module.exports = { coverageKeys, coverageLabel, trackCoverage, createRangeScheduler, diskFence, diskScopes, diskDeleteScope, diskCoverage, registerTimeline, timelineWindow, scaleAssDocument, normalizeAssScale, convertAssDocument, exportRanges, collectSrt, collectTrackSamples, srtTime, srtBlock, exportFilename, normalizeStyle, readStyle, captionShadow, captionCss, measureFont, directorySubtitles, listSubtitleFolder, autoMatches, automaticAllowed, readChoices, saveChoice, matchPreference, trackIdentity, validChoice, diskOpen, diskGet, diskPut, diskDrop, diskStats, diskClear, assetKey, windowKey, windowEntries, mergeWindow, convertChinese, cueText, trackDescription, request, readRange, readMoov, parseMetadata, compactMoov, packMoov, unpackMoov, storeMoov, indexTrack, extract, decode, decodeFile, parseExternal, pool, ranges, matching, listFolder, cloudFile };
+        module.exports = { coverageKeys, coverageLabel, trackCoverage, preloadWindows, createRangeScheduler, diskFence, diskScopes, diskDeleteScope, diskCoverage, registerTimeline, timelineWindow, scaleAssDocument, normalizeAssScale, convertAssDocument, exportRanges, collectSrt, collectTrackSamples, srtTime, srtBlock, exportFilename, normalizeStyle, readStyle, captionShadow, captionCss, measureFont, directorySubtitles, listSubtitleFolder, autoMatches, automaticAllowed, readChoices, saveChoice, matchPreference, trackIdentity, validChoice, diskOpen, diskGet, diskPut, diskDrop, diskStats, diskClear, assetKey, windowKey, windowEntries, mergeWindow, convertChinese, cueText, trackDescription, request, readRange, readMoov, parseMetadata, compactMoov, packMoov, unpackMoov, storeMoov, indexTrack, extract, decode, decodeFile, parseExternal, pool, ranges, matching, listFolder, cloudFile };
         return;
     }
     // Module: browser/bootstrap.mjs
@@ -1936,7 +1953,7 @@
         s.job = null;
         s.task = null;
         s.windowAbort = null;
-        s.loading = null;
+        s.loading = null;s.loadingWindow=null;s.loadingOrigin=null;s.loadingPrime=false;
         s.progress.delete('selection');
         s.selection = null;
         s.failedWindows.clear();
@@ -2130,22 +2147,23 @@
         if (!idx)
             return;
         const at = Math.max(0, s.video.currentTime - s.offset), win = Math.floor(at / WINDOW);
-        const desired = [win];
-        if (at % WINDOW >= WINDOW - 25 || force)
-            desired.push(win + 1);
+        const duration=Number.isFinite(s.video.duration)?Math.max(0,s.video.duration-s.offset):Infinity;
+        const prime=(force&&!s.ready.size&&!s.task)||(s.loadingPrime&&s.loadingOrigin===win);
+        const desired=preloadWindows(at,s.video.playbackRate,s.rangeLatency,{paused:s.video.paused,prime,duration});
         const missing = desired.filter(x => !s.ready.has(x) && !s.failedWindows?.has(x));
-        if (!missing.length)
-            return;
         if (s.task) {
-            if (force && !desired.every(x => s.loading?.includes(x))) {
-                s.queued = true;
-                s.windowAbort?.abort();
+            // Drop stale speculative work on seek or changed demand, but do
+            // not abort a useful current-window request just to extend horizon.
+            const current=s.loadingWindow;
+            if ((current!=null&&!desired.includes(current)) || (missing.includes(win)&&current!=null&&current!==win)) {
+                s.queued=missing.length>0;s.windowAbort?.abort();
             }
             return;
         }
+        if (!missing.length)return;
         const ac = new AbortController();
         s.windowAbort = ac;
-        s.loading = missing;
+        s.loading = missing;s.loadingWindow=missing[0];s.loadingOrigin=win;s.loadingPrime=prime;
         const relay = () => ac.abort();
         job.signal.addEventListener('abort', relay, { once: true });
         s.task = ac;
@@ -2159,7 +2177,7 @@
         try {
             const fence = await diskFence();
             for (const n of missing) {
-                failedWindow = n;
+                failedWindow = n;s.loadingWindow=n;
                 if (ac.signal.aborted)
                     throw cancelled();
                 const diskKey = s.diskAsset && cacheEpoch === diskEpoch ? windowKey(s.diskAsset, id, n) : null;
@@ -2174,9 +2192,9 @@
                     for (const [k,v] of persisted) if (!cache.has(k)) cache.set(k,v);
                 }
                 try {
-                    await extract({ url: s.url, schedulerScope: rootSession(s), signal: ac.signal, version: s.mediaVersion, onRetry: (id, event) => progressRetry(s, 'selection', token, id, event) }, idx, n * WINDOW, (n + 1) * WINDOW, cache, (done, total) => { if (!active(s) || s.job !== job || ac.signal.aborted || !total)
+                    await extract({ url: s.url, schedulerScope: rootSession(s), priority:n===Math.floor(Math.max(0,s.video.currentTime-s.offset)/WINDOW)?'playback':'background', signal: ac.signal, version: s.mediaVersion, onRetry: (id, event) => progressRetry(s, 'selection', token, id, event) }, idx, n * WINDOW, (n + 1) * WINDOW, cache, (done, total) => { if (!active(s) || s.job !== job || ac.signal.aborted || !total)
                         return; if (!token)
-                        token = progressStart(s, 'selection', '正在加载字幕', 'embedded'); progressUpdate(s, 'selection', token, `正在加载字幕（${missing.indexOf(n) + 1}/${missing.length} 段） · ${done}/${total} 请求`, done, total); }, { at: Math.max(n * WINDOW, s.video.currentTime - s.offset), onBatch: batch => { if (active(s) && s.job === job && !ac.signal.aborted)
+                        token = progressStart(s, 'selection', '正在加载字幕', 'embedded'); progressUpdate(s, 'selection', token, `正在加载字幕（${missing.indexOf(n) + 1}/${missing.length} 段） · ${done}/${total} 请求`, done, total); }, { at: Math.max(n * WINDOW, s.video.currentTime - s.offset), onRangeTiming:ms=>{if(!ac.signal.aborted)s.rangeLatency=Math.min(15000,.75*(s.rangeLatency??1000)+.25*ms);}, onBatch: batch => { if (active(s) && s.job === job && !ac.signal.aborted)
                             append(s, batch); } });
                 }
                 finally {
@@ -2207,10 +2225,10 @@
             job.signal.removeEventListener('abort', relay);
             if (s.task === ac) {
                 s.task = null;
-                s.loading = null;
+                s.loading = null;s.loadingWindow=null;s.loadingOrigin=null;s.loadingPrime=false;
                 if (s.queued && active(s) && s.job === job) {
                     s.queued = null;
-                    void loadWindow(s, true);
+                    void loadWindow(s);
                 }
             }
         }

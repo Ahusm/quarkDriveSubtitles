@@ -15,7 +15,7 @@ globalThis.localStorage = { getItem() { return null; } };
 const browser = await import('../src/browser/start.mjs');
 assert.equal(typeof browser.startBrowser, 'function');
 console.log('PASS: native browser module graph resolves.');
-const tests = ['core', 'export', 'conversion', 'scale', 'edge-cases', 'cache-coverage', 'scheduler'];
+const tests = ['core', 'export', 'conversion', 'scale', 'edge-cases', 'cache-coverage', 'scheduler', 'preload'];
 for (const target of ['source','bundle']) {
     for (const test of tests) {
         console.log(`\n--- ${target}: ${test} ---`);

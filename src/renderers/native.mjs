@@ -17,7 +17,7 @@ import { loadWindow } from '../browser/embedded.mjs';
         s.job = null;
         s.task = null;
         s.windowAbort = null;
-        s.loading = null;
+        s.loading = null;s.loadingWindow=null;s.loadingOrigin=null;s.loadingPrime=false;
         s.progress.delete('selection');
         s.selection = null;
         s.failedWindows.clear();

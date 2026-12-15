@@ -9,7 +9,7 @@ import { cancelAuto, remember } from './choice-controller.mjs';
 import { activate, append } from '../renderers/native.mjs';
 import { trackIdentity } from '../storage/choices.mjs';
 import { validFid } from '../core/identity.mjs';
-import { mergeWindow, windowEntries } from '../core/timeline.mjs';
+import { mergeWindow, preloadWindows, windowEntries } from '../core/timeline.mjs';
 import { extract } from '../services/extraction.mjs';
 
     // ---- 12. Embedded subtitle loading ----
@@ -117,22 +117,23 @@ import { extract } from '../services/extraction.mjs';
         if (!idx)
             return;
         const at = Math.max(0, s.video.currentTime - s.offset), win = Math.floor(at / WINDOW);
-        const desired = [win];
-        if (at % WINDOW >= WINDOW - 25 || force)
-            desired.push(win + 1);
+        const duration=Number.isFinite(s.video.duration)?Math.max(0,s.video.duration-s.offset):Infinity;
+        const prime=(force&&!s.ready.size&&!s.task)||(s.loadingPrime&&s.loadingOrigin===win);
+        const desired=preloadWindows(at,s.video.playbackRate,s.rangeLatency,{paused:s.video.paused,prime,duration});
         const missing = desired.filter(x => !s.ready.has(x) && !s.failedWindows?.has(x));
-        if (!missing.length)
-            return;
         if (s.task) {
-            if (force && !desired.every(x => s.loading?.includes(x))) {
-                s.queued = true;
-                s.windowAbort?.abort();
+            // Drop stale speculative work on seek or changed demand, but do
+            // not abort a useful current-window request just to extend horizon.
+            const current=s.loadingWindow;
+            if ((current!=null&&!desired.includes(current)) || (missing.includes(win)&&current!=null&&current!==win)) {
+                s.queued=missing.length>0;s.windowAbort?.abort();
             }
             return;
         }
+        if (!missing.length)return;
         const ac = new AbortController();
         s.windowAbort = ac;
-        s.loading = missing;
+        s.loading = missing;s.loadingWindow=missing[0];s.loadingOrigin=win;s.loadingPrime=prime;
         const relay = () => ac.abort();
         job.signal.addEventListener('abort', relay, { once: true });
         s.task = ac;
@@ -146,7 +147,7 @@ import { extract } from '../services/extraction.mjs';
         try {
             const fence = await diskFence();
             for (const n of missing) {
-                failedWindow = n;
+                failedWindow = n;s.loadingWindow=n;
                 if (ac.signal.aborted)
                     throw cancelled();
                 const diskKey = s.diskAsset && cacheEpoch === diskEpoch ? windowKey(s.diskAsset, id, n) : null;
@@ -161,9 +162,9 @@ import { extract } from '../services/extraction.mjs';
                     for (const [k,v] of persisted) if (!cache.has(k)) cache.set(k,v);
                 }
                 try {
-                    await extract({ url: s.url, schedulerScope: rootSession(s), signal: ac.signal, version: s.mediaVersion, onRetry: (id, event) => progressRetry(s, 'selection', token, id, event) }, idx, n * WINDOW, (n + 1) * WINDOW, cache, (done, total) => { if (!active(s) || s.job !== job || ac.signal.aborted || !total)
+                    await extract({ url: s.url, schedulerScope: rootSession(s), priority:n===Math.floor(Math.max(0,s.video.currentTime-s.offset)/WINDOW)?'playback':'background', signal: ac.signal, version: s.mediaVersion, onRetry: (id, event) => progressRetry(s, 'selection', token, id, event) }, idx, n * WINDOW, (n + 1) * WINDOW, cache, (done, total) => { if (!active(s) || s.job !== job || ac.signal.aborted || !total)
                         return; if (!token)
-                        token = progressStart(s, 'selection', '正在加载字幕', 'embedded'); progressUpdate(s, 'selection', token, `正在加载字幕（${missing.indexOf(n) + 1}/${missing.length} 段） · ${done}/${total} 请求`, done, total); }, { at: Math.max(n * WINDOW, s.video.currentTime - s.offset), onBatch: batch => { if (active(s) && s.job === job && !ac.signal.aborted)
+                        token = progressStart(s, 'selection', '正在加载字幕', 'embedded'); progressUpdate(s, 'selection', token, `正在加载字幕（${missing.indexOf(n) + 1}/${missing.length} 段） · ${done}/${total} 请求`, done, total); }, { at: Math.max(n * WINDOW, s.video.currentTime - s.offset), onRangeTiming:ms=>{if(!ac.signal.aborted)s.rangeLatency=Math.min(15000,.75*(s.rangeLatency??1000)+.25*ms);}, onBatch: batch => { if (active(s) && s.job === job && !ac.signal.aborted)
                             append(s, batch); } });
                 }
                 finally {
@@ -194,10 +195,10 @@ import { extract } from '../services/extraction.mjs';
             job.signal.removeEventListener('abort', relay);
             if (s.task === ac) {
                 s.task = null;
-                s.loading = null;
+                s.loading = null;s.loadingWindow=null;s.loadingOrigin=null;s.loadingPrime=false;
                 if (s.queued && active(s) && s.job === job) {
                     s.queued = null;
-                    void loadWindow(s, true);
+                    void loadWindow(s);
                 }
             }
         }

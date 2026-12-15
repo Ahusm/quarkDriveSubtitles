@@ -6,7 +6,7 @@ import { pool } from '../core/scheduling.mjs';
     // ---- 04. Range extraction and scheduling ----
     function priority(s, at) { return s.start <= at && s.end > at ? 0 : s.start > at ? 1 + s.start - at : 1e9 + at - s.end; }
     async function extract(source, index, begin, end, cache, onProgress = () => { }, options = {}) {
-        const { at = begin, onBatch = () => { } } = options;
+        const { at = begin, onBatch = () => { }, onRangeTiming = () => {} } = options;
         const list = timelineWindow(index,begin,end), missing = list.filter(s => !cache.has(sampleKey(s)));
         const result = items => items.map(s => ({ start: s.start, end: s.end, text: cache.get(sampleKey(s)) })).filter(s => s.text?.trim());
         // The cached entries are available immediately. Keep edit-list duplicates
@@ -30,7 +30,9 @@ import { pool } from '../core/scheduling.mjs';
         let done = 0;
         onProgress(0, groups.length);
         await pool(groups, 4, async (g) => {
+            const started = performance.now();
             const a = await readRange(source, g.start, g.end), decoded = [];
+            onRangeTiming(performance.now()-started);
             for (const s of g.samples)
                 decoded.push([sampleKey(s), decode(a.subarray(s.offset - g.start, s.offset - g.start + s.size))]);
             for (const [k, text] of decoded)

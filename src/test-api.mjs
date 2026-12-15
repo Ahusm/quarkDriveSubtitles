@@ -1,5 +1,5 @@
 import { coverageKeys, coverageLabel, trackCoverage } from './core/cache-coverage.mjs';
-import { mergeWindow, registerTimeline, timelineWindow, windowEntries } from './core/timeline.mjs';
+import { preloadWindows, mergeWindow, registerTimeline, timelineWindow, windowEntries } from './core/timeline.mjs';
 import { convertAssDocument, convertChinese, cueText, normalizeAssScale, scaleAssDocument } from './core/conversion.mjs';
 import { collectSrt, exportFilename, srtBlock, srtTime } from './services/export.mjs';
 import { collectTrackSamples, exportRanges } from './services/track-samples.mjs';
@@ -15,4 +15,4 @@ import { decodeFile, parseExternal } from './parsers/external.mjs';
 
     // CommonJS compatibility in the release is generated from these named exports.
 
-export { coverageKeys, coverageLabel, trackCoverage, createRangeScheduler, diskFence, diskScopes, diskDeleteScope, diskCoverage, registerTimeline, timelineWindow, scaleAssDocument, normalizeAssScale, convertAssDocument, exportRanges, collectSrt, collectTrackSamples, srtTime, srtBlock, exportFilename, normalizeStyle, readStyle, captionShadow, captionCss, measureFont, directorySubtitles, listSubtitleFolder, autoMatches, automaticAllowed, readChoices, saveChoice, matchPreference, trackIdentity, validChoice, diskOpen, diskGet, diskPut, diskDrop, diskStats, diskClear, assetKey, windowKey, windowEntries, mergeWindow, convertChinese, cueText, trackDescription, request, readRange, readMoov, parseMetadata, compactMoov, packMoov, unpackMoov, storeMoov, indexTrack, extract, decode, decodeFile, parseExternal, pool, ranges, matching, listFolder, cloudFile };
+export { coverageKeys, coverageLabel, trackCoverage, preloadWindows, createRangeScheduler, diskFence, diskScopes, diskDeleteScope, diskCoverage, registerTimeline, timelineWindow, scaleAssDocument, normalizeAssScale, convertAssDocument, exportRanges, collectSrt, collectTrackSamples, srtTime, srtBlock, exportFilename, normalizeStyle, readStyle, captionShadow, captionCss, measureFont, directorySubtitles, listSubtitleFolder, autoMatches, automaticAllowed, readChoices, saveChoice, matchPreference, trackIdentity, validChoice, diskOpen, diskGet, diskPut, diskDrop, diskStats, diskClear, assetKey, windowKey, windowEntries, mergeWindow, convertChinese, cueText, trackDescription, request, readRange, readMoov, parseMetadata, compactMoov, packMoov, unpackMoov, storeMoov, indexTrack, extract, decode, decodeFile, parseExternal, pool, ranges, matching, listFolder, cloudFile };
