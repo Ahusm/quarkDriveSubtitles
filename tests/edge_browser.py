@@ -28,7 +28,7 @@ with sync_playwright() as pw:
  button('字幕工具 ›').click();button('按视频及轨道管理缓存 ›').click();p.on('dialog',lambda d:d.accept());button('清空字幕缓存').click();p.wait_for_function('audit.catalog.size===0');check(p.evaluate('audit.root().diskAsset')=='a'*64,'clearing does not discard immutable media cache identity')
  check(p.evaluate('document.querySelector("video").textTracks[0].cues.length>0'),'clear leaves visible cues intact')
  check(p.evaluate('''async()=>!(await audit.put('old',new ArrayBuffer(1),1,audit.epoch()-1))'''),'old epoch cannot write after clear')
- button('‹ 缓存管理').click();button('‹ 字幕工具').click();button('字幕设置 ›').click();button('高级样式 ›').click();h.get_by_label('描边粗细').evaluate('e=>{window.oldSlider=e}');p.evaluate('audit.status("后台字幕加载完成")');check(p.evaluate('oldSlider.isConnected'),'background status does not replace active editor')
+ button('‹ 缓存管理').click();button('‹ 字幕工具').click();button('字幕设置 ›').click();button('高级样式 ›').click();h.get_by_label('描边粗细',exact=True).evaluate('e=>{window.oldSlider=e}');p.evaluate('audit.status("后台字幕加载完成")');check(p.evaluate('oldSlider.isConnected'),'background status does not replace active editor')
  # Selecting same track from memory creates new windows. It must persist cache entries
  # even though all raw samples were previously downloaded before clearing.
  p.evaluate('async()=>{await audit.activate()}');p.wait_for_function('[...audit.data.keys()].some(k=>k.endsWith(":window:0"))');check(True,'cached RAM samples are written to new disk generation on next playback load')

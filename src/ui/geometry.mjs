@@ -72,11 +72,12 @@ import { browse } from '../browser/external.mjs';
     // special for rendering (status updates must not replace active controls).
     function isSettingsPage() { return ['settings','advanced','export','tools','storage','cache','cacheManage'].includes(viewState.menuPage); }
     function cancelHoverClose(){clearTimeout(runtimeState.closeTimer);runtimeState.closeTimer=0;}
+    const editingRangeNumber=()=>!!runtimeState.host?.shadowRoot?.activeElement?.matches?.("input[data-range-number]:not([hidden])");
     function scheduleHoverClose() {
-        if(!runtimeState.open||viewState.cloudOpen||runtimeState.dragPointer!==null||runtimeState.closeTimer)return;
+        if(!runtimeState.open||viewState.cloudOpen||runtimeState.dragPointer!==null||editingRangeNumber()||runtimeState.closeTimer)return;
         runtimeState.closeTimer=setTimeout(()=>{
             runtimeState.closeTimer=0;
-            if(runtimeState.open&&!viewState.cloudOpen&&runtimeState.dragPointer===null&&runtimeState.host&&!runtimeState.host.matches(':hover'))setOpen(false);
+            if(runtimeState.open&&!viewState.cloudOpen&&runtimeState.dragPointer===null&&!editingRangeNumber()&&runtimeState.host&&!runtimeState.host.matches(':hover'))setOpen(false);
         },Math.max(220,runtimeState.hoverGraceUntil-performance.now()));
     }
     function menuPointerMove(e){

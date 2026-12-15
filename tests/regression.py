@@ -52,7 +52,7 @@ with sync_playwright() as pw:
  before_bytes=p.locator('video').screenshot()
  advanced();h.get_by_label('字幕字体',exact=True).select_option('mono');h.get_by_role('switch',name='字幕加粗',exact=True).click();h.get_by_label('描边颜色',exact=True).evaluate("e=>{e.value='#ff0000';e.dispatchEvent(new Event('input',{bubbles:true}))}");setrange('描边粗细',3);setrange('阴影强度',70)
  check('Consolas' in style() and 'font-weight:bold' in style() and '#ff0000' in style() and 'rgba(0,0,0,0.7)' in style(),'advanced declarations')
- check(h.get_by_label('描边粗细').evaluate('e=>getComputedStyle(e).accentColor')=='rgb(13, 83, 255)','blue slider')
+ check(h.get_by_label('描边粗细',exact=True).evaluate('e=>getComputedStyle(e).accentColor')=='rgb(13, 83, 255)','blue slider')
  check(stored('qds-subtitle-style')['font']=='mono' and stored('qds-subtitle-style')['outlineWidth']==3,'advanced persistence')
  check(len(showtracks())==2,'style change retains both tracks')
  p.mouse.click(10,10);p.wait_for_timeout(400);after_bytes=p.locator('video').screenshot()

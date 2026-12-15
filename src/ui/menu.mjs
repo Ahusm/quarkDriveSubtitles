@@ -5,7 +5,7 @@ import { closeDialog, fitPanel, hideSub, isSettingsPage, navigateSettings, openC
 import { applyStyle, button, node, viewState } from './style.mjs';
 import { active, otherSlot, rootSession, selectedSlot, status, title } from '../browser/session-utils.mjs';
 import { browse, external, loadCloud, localFiles, importedExternalStats, clearUnusedImported } from '../browser/external.mjs';
-import { assScaleFor, FONT_OPTIONS, clampPercent, defaults } from '../core/style.mjs';
+import { FONT_OPTIONS, defaults } from '../core/style.mjs';
 import { refreshCues, updateConversion } from '../renderers/native.mjs';
 import { normalizeAssScale } from '../core/conversion.mjs';
 import { cancelAuto, choiceState, closeByUser, ensureDirectorySubtitles, persistChoices } from '../browser/choice-controller.mjs';
@@ -60,13 +60,17 @@ import { showProgress } from './progress.mjs';
     .settings{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:50px;padding:7px 10px}
     .settings select,.settings input[type=number]{background:#1e1e1e;color:#fff;border:1px solid #555;border-radius:6px;padding:6px;max-width:150px}
     .settings input[type=range]{width:112px;accent-color:#0d53ff}
+    .settings .range-control{display:flex;align-items:center;justify-content:flex-end;gap:6px;min-width:0;flex:0 1 184px}
+    .range-control input[type=range]{flex:1 1 90px;min-width:32px;width:90px;margin:0}
+    .settings .range-control input[type=number]{width:62px;min-width:0;padding:4px 3px;text-align:right;font-variant-numeric:tabular-nums;appearance:textfield;-moz-appearance:textfield}
+    .range-control input[type=number]::-webkit-inner-spin-button,.range-control input[type=number]::-webkit-outer-spin-button{-webkit-appearance:none;margin:0}
+    .range-control .range-unit{flex:none;color:#aaa;font-size:12px}
     [hidden]{display:none!important}
     .group-label{padding:8px 10px 2px;font-size:12px;color:#a6a6a6}
     .group-label:not(:first-child){margin-top:3px}
     .cache-management .settings{min-height:38px}
     .cache-management .cache-row[data-level=track]{padding-left:20px}
     .cache-management .cache-row[data-level=asset]{border-top:1px solid #ffffff16;font-weight:600}
-    .position-value{min-width:40px;text-align:right;font-variant-numeric:tabular-nums;color:#aaa}
     .settings input[type=color]{width:34px;height:28px;background:none;border:0}
     .seg{display:flex;background:#222;border-radius:7px;padding:2px}
     .seg button,.smallbtn{background:transparent;border:0;padding:6px 9px;border-radius:5px}
@@ -198,6 +202,33 @@ import { showProgress } from './progress.mjs';
         b.onclick = () => { const next = b.getAttribute('aria-checked') !== 'true'; change(next); b.setAttribute('aria-checked', String(next)); };
         return b;
     }
+    // A single native range is the canonical min/max/step normalizer. Keep
+    // incomplete numeric edits intact until Enter/blur, without applying them.
+    function rangeControl(label,value,min,max,step,unit,update){
+        const control=node('div','range-control'),slider=node('input'),number=node('input');
+        slider.type='range';number.type='number';
+        for(const input of [slider,number]){input.min=min;input.max=max;input.step=step;}
+        slider.value=value;number.value=slider.value;
+        slider.setAttribute('aria-label',label);
+        number.setAttribute('aria-label',label+' 数值');number.dataset.rangeNumber='true';
+        number.title=`${min}–${max}${unit}，步长 ${step}；回车确认`;
+        const fromSlider=save=>{number.value=slider.value;update(+slider.value,save);};
+        slider.oninput=()=>fromSlider(false);slider.onchange=()=>fromSlider(true);
+        number.oninput=()=>{
+            if(number.value!==''&&number.validity.valid){slider.value=number.value;update(+slider.value,true);}
+        };
+        const commit=()=>{
+            const previous=slider.value;
+            if(number.value!==''&&Number.isFinite(number.valueAsNumber))slider.value=number.value;
+            number.value=slider.value;
+            if(slider.value!==previous)update(+slider.value,true);
+        };
+        number.onfocus=cancelHoverClose;
+        number.onblur=()=>{commit();queueMicrotask(scheduleHoverClose);};
+        number.onchange=commit;
+        number.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();commit();number.blur();}};
+        control.append(slider,number,node('span','range-unit',unit));return control;
+    }
     function renderSettings(s, p) {
         const header = node('div', 'setting-head'), back = node('button', '', '‹ 字幕设置'), reset = node('button', '', '恢复默认设置 ↻');
         back.onclick = () => navigateSettings('main');
@@ -228,30 +259,19 @@ import { showProgress } from './progress.mjs';
         color.setAttribute('aria-label', '字幕颜色');
         color.oninput = () => { viewState.prefs.color = color.value; applyStyle(s); };
         row('字幕颜色', color,'native');
-        const opacity = node('div', 'shift'), slider = node('input'), pct = node('span', '', viewState.prefs.opacity + '%');
-        slider.type = 'range';
-        slider.min = 0;
-        slider.max = 100;
-        slider.value = viewState.prefs.opacity;
-        slider.setAttribute('aria-label', '背景透明度');
-        slider.oninput = () => { viewState.prefs.opacity = +slider.value; pct.textContent = viewState.prefs.opacity + '%'; applyStyle(s); };
-        opacity.append(slider, pct);
-        row('背景透明度', opacity,'native');
+        const preferenceRange=(key,label,min,max,step,unit='%')=>rangeControl(label,viewState.prefs[key],min,max,step,unit,v=>{viewState.prefs[key]=v;applyStyle(s);});
+        row('背景透明度',preferenceRange('opacity','背景透明度',0,100,1),'native');
         const advanced = button('高级样式 ›', () => navigateSettings('advanced'));
         advanced.dataset.assControl='native';p.append(advanced);
         group('位置与布局','layout');
-        const positionSlider = (key, label) => { const control = node('div', 'shift position-control'), slider = node('input'), pct = node('span', 'position-value', viewState.prefs[key] + '%'); slider.type = 'range'; slider.min = 0; slider.max = 100; slider.step = 1; slider.value = viewState.prefs[key]; slider.setAttribute('aria-label', label); slider.oninput = () => { viewState.prefs[key] = clampPercent(+slider.value); pct.textContent = viewState.prefs[key] + '%'; applyStyle(s); }; control.append(slider, pct); row(label, control,'position'); };
+        const positionSlider=(key,label)=>row(label,preferenceRange(key,label,0,100,1),'position');
         if (s.owner) {
             row('同步主字幕设置', toggleControl('同步主字幕设置', viewState.prefs.secondarySync, '副字幕跟随主字幕位置；ASS 原始特效采用上下分区，时间偏移仍独立', next => {
                 viewState.prefs.secondarySync = next; applyStyle(s); render();
             }));
         }
         if (s.owner && viewState.prefs.secondarySync) {
-            const control = node('div','shift position-control'), slider = node('input'), pct = node('span','position-value',viewState.prefs.secondaryGap+'%');
-            slider.type='range'; slider.min=0; slider.max=10; slider.step=.5; slider.value=viewState.prefs.secondaryGap;
-            slider.setAttribute('aria-label','主副字幕垂直间距');
-            slider.oninput=()=>{viewState.prefs.secondaryGap=+slider.value;pct.textContent=viewState.prefs.secondaryGap+'%';applyStyle(s);};
-            control.append(slider,pct);row('垂直间距',control);
+            row('垂直间距',preferenceRange('secondaryGap','主副字幕垂直间距',0,10,.5));
         } else {
             positionSlider(s.owner ? 'secondaryX' : 'x', s.owner ? '副字幕水平位置' : '水平位置');
             positionSlider(s.owner ? 'secondaryY' : 'y', s.owner ? '副字幕垂直位置' : '垂直位置');
@@ -281,11 +301,8 @@ import { showProgress } from './progress.mjs';
         // Each role has its own persisted scale; linked positioning never links fonts.
         for(const slot of [rootSession(s),rootSession(s).secondary]){
             const role=slot.owner?'副字幕':'主字幕',scaleKey=slot.owner?'secondaryAssFontScale':'assFontScale';
-            const control=node('div','shift position-control'),slider=node('input'),value=node('span','position-value',assScaleFor(viewState.prefs,!!slot.owner)+'%');
-            slider.type='range';slider.min=50;slider.max=200;slider.step=5;slider.value=viewState.prefs[scaleKey];slider.setAttribute('aria-label',role+' ASS 字号');
-            const update=save=>{viewState.prefs[scaleKey]=normalizeAssScale(+slider.value);value.textContent=viewState.prefs[scaleKey]+'%';if(save)applyStyle(slot);else reconcileAss(slot);};
-            slider.oninput=()=>update(false);slider.onchange=()=>update(true);
-            control.append(slider,value);row(role+' ASS 字号',control,slot.owner?'scale-secondary':'scale-primary');
+            const control=rangeControl(role+' ASS 字号',viewState.prefs[scaleKey],50,200,5,'%',(value,save)=>{viewState.prefs[scaleKey]=normalizeAssScale(value);if(save)applyStyle(slot);else reconcileAss(slot);});
+            row(role+' ASS 字号',control,slot.owner?'scale-secondary':'scale-primary');
         }
             const fontInput=node('input');fontInput.type='file';fontInput.accept='.ttf,.otf';fontInput.multiple=true;fontInput.hidden=true;
             const fontLabel=node('div','head',`本页本地字体：${localAssFontCount()} 个（不保存、不上传）`);fontLabel.setAttribute('role','status');
@@ -393,11 +410,7 @@ import { showProgress } from './progress.mjs';
         row('字幕加粗',toggleControl('字幕加粗',viewState.prefs.bold,'加粗主副字幕',next=>{viewState.prefs.bold=next;applyStyle(s);}));
         const color=node('input');color.type='color';color.value=viewState.prefs.outlineColor;color.setAttribute('aria-label','描边颜色');
         color.oninput=()=>{viewState.prefs.outlineColor=color.value;applyStyle(s);};row('描边颜色',color);
-        const range=(key,label,max,step,unit)=>{
-            const control=node('div','shift position-control'), slider=node('input'), pct=node('span','position-value',viewState.prefs[key]+unit);
-            slider.type='range';slider.min=0;slider.max=max;slider.step=step;slider.value=viewState.prefs[key];slider.setAttribute('aria-label',label);
-            slider.oninput=()=>{viewState.prefs[key]=+slider.value;pct.textContent=viewState.prefs[key]+unit;applyStyle(s);};control.append(slider,pct);row(label,control);
-        };
+        const range=(key,label,max,step,unit)=>row(label,rangeControl(label,viewState.prefs[key],0,max,step,unit,v=>{viewState.prefs[key]=v;applyStyle(s);}));
         range('outlineWidth','描边粗细',4,.5,'px');
         range('shadow','阴影强度',100,5,'%');
     }
