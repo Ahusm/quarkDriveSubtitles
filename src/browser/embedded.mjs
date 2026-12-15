@@ -29,8 +29,7 @@ import { extract } from '../services/extraction.mjs';
                     const source = { url: s.url, signal: s.life.signal, onRetry: (id, event) => progressRetry(s, 'metadata', token, id, event) };
                     let version = null;
                     source.onRangeInfo = info => { version = info; };
-                    const fence = await diskFence();
-                    const head = await readRange(source, 0, 15, () => active(s));
+                    const [fence,head] = await Promise.all([diskFence(),readRange(source,0,15,()=>active(s))]);
                     delete source.onRangeInfo;
                     ensure(s);
                     const key = await assetKey(s.fid, s.url, version);
@@ -72,7 +71,7 @@ import { extract } from '../services/extraction.mjs';
                     }
                     ensure(s);
                     status(s, s.meta.tracks.length ? `检测到 ${s.meta.tracks.length} 条内嵌字幕${s.diskHit ? '（缓存）' : ''}` : '未找到内嵌字幕');
-                    if (['export','cache'].includes(viewState.menuPage)) render();
+                    if (['export','cache','cacheManage'].includes(viewState.menuPage)) render();
                     return s.meta;
                 }
                 finally {
@@ -81,7 +80,7 @@ import { extract } from '../services/extraction.mjs';
             })().catch(e => { s.metaPromise = null; if (active(s)) {
                 s.metaError = e.message;
                 status(s, `内嵌字幕检测失败：${e.message}（可手动重试）`);
-                if(['export','cache'].includes(viewState.menuPage))render();
+                if(['export','cache','cacheManage'].includes(viewState.menuPage))render();
             } throw e; });
         }
         return s.metaPromise;
@@ -148,6 +147,9 @@ import { extract } from '../services/extraction.mjs';
             const fence = await diskFence();
             for (const n of missing) {
                 failedWindow = n;s.loadingWindow=n;
+                const now=Math.max(0,s.video.currentTime-s.offset),nowWin=Math.floor(now/WINDOW);
+                const stillNeeded=preloadWindows(now,s.video.playbackRate,s.rangeLatency,{paused:s.video.paused,prime:s.loadingPrime&&s.loadingOrigin===nowWin,duration});
+                if(!stillNeeded.includes(n)){s.queued=true;break;}
                 if (ac.signal.aborted)
                     throw cancelled();
                 const diskKey = s.diskAsset && cacheEpoch === diskEpoch ? windowKey(s.diskAsset, id, n) : null;

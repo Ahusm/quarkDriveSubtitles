@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         夸克网盘网页字幕增强
 // @namespace    local.quark.drive.subtitles
-// @version      0.4.1
+// @version      0.4.2
 // @description  原播放器内嵌 tx3g 字幕、外挂字幕、网盘字幕选择、同目录匹配、双字幕、高级样式、SRT 导出、ASS 原始特效及轨道缓存状态
 // @match        https://pan.quark.cn/*
 // @grant        GM_xmlhttpRequest
@@ -143,54 +143,7 @@
 
     // Session-scoped, in-flight only: no extra byte cache or credential retention.
     const rangeSchedulers = new WeakMap();
-    function createRangeScheduler(limit=4) {
-        const entries=new Set();let running=0,background=0;
-        const pump=()=>{
-            while(running<limit){
-                const waiting=[...entries].filter(e=>!e.started&&e.subs.size);
-                const e=waiting.find(e=>e.priority===0)|| (background<Math.max(1,limit-1)?waiting[0]:null);
-                if(!e)return;
-                e.started=true;e.background=e.priority!==0;running++;if(e.background)background++;
-                const notify=(id,event)=>{for(const sub of e.subs){try{sub.retry?.(id,event);}catch{}}};
-                void readRangeDirect({...e.source,signal:e.ac.signal,onRetry:notify},e.start,e.end).then(
-                    bytes=>finish(e,null,bytes),error=>finish(e,error));
-            }
-        };
-        function finish(e,error,bytes){
-            entries.delete(e);running--;if(e.background)background--;
-            for(const sub of e.subs){sub.cleanup();if(error)sub.reject(error);else if(!sub.valid())sub.reject(cancelled());else sub.resolve(bytes.subarray(sub.start-e.start,sub.end-e.start+1));}
-            e.subs.clear();pump();
-        }
-        function subscribe(source,start,end,valid=()=>true){
-            if(source.signal?.aborted||!valid())return Promise.reject(cancelled());
-            // Only a strong, validated version can share bytes. URL is part of
-            // identity so changes to the authorized media source stay isolated.
-            const v=source.version,identity=v&&/^"[^"\r\n]+"$/.test(v.etag)&&Number.isSafeInteger(v.total)&&v.total>end&&!source.onRangeInfo?JSON.stringify([source.url,v.etag,v.total]):null;
-            // Split only around already queued/in-flight bytes. No speculative
-            // expansion, and cap assembly size to subtitle-range limits.
-            const covering=identity&&[...entries].find(x=>x.identity===identity&&!x.ac.signal.aborted&&x.start<=start&&x.end>=end);
-            const overlap=!covering&&identity&&end-start<262144&&[...entries].find(x=>x.identity===identity&&!x.ac.signal.aborted&&x.start<=end&&x.end>=start&&!(x.start<=start&&x.end>=end));
-            if(overlap){
-                const a=Math.max(start,overlap.start),b=Math.min(end,overlap.end),parts=[];
-                const ac=new AbortController(),relay=()=>ac.abort();source.signal?.addEventListener('abort',relay,{once:true});
-                const scoped={...source,signal:ac.signal};
-                parts.push([a,b]);if(start<a)parts.push([start,a-1]);if(b<end)parts.push([b+1,end]);
-                return Promise.all(parts.map(async ([lo,hi])=>[lo,await subscribe(scoped,lo,hi,valid)]))
-                    .then(chunks=>{const out=new Uint8Array(end-start+1);for(const [lo,bytes] of chunks)out.set(bytes,lo-start);return out;})
-                    .catch(error=>{ac.abort();throw error;}).finally(()=>source.signal?.removeEventListener('abort',relay));
-            }
-            const priority=source.priority==='background'?1:0;
-            let e=covering;
-            if(!e){e={identity,source:{url:source.url,version:v,onRangeInfo:source.onRangeInfo},start,end,priority,started:false,ac:new AbortController(),subs:new Set()};entries.add(e);}
-            e.priority=Math.min(e.priority,priority);
-            return new Promise((resolve,reject)=>{
-                const sub={start,end,resolve,reject,valid,retry:source.onRetry,cleanup:()=>source.signal?.removeEventListener('abort',abort)};
-                const abort=()=>{sub.cleanup();e.subs.delete(sub);reject(cancelled());if(!e.subs.size){entries.delete(e);e.ac.abort();}pump();};
-                e.subs.add(sub);source.signal?.addEventListener('abort',abort,{once:true});pump();
-            });
-        }
-        return subscribe;
-    }
+    function createRangeScheduler(limit=4) {return makeRangeScheduler(readRangeDirect,cancelled,limit);}
     function readRange(source,start,end,valid=()=>true){
         if(!source.schedulerScope)return readRangeDirect(source,start,end,valid);
         if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||start<0||end<start)return Promise.reject(Error('无效 Range'));
@@ -220,6 +173,55 @@
         if (error)
             throw error;
         return out;
+    }
+
+    function makeRangeScheduler(read,abortError,limit=4) {
+        const entries=new Set();let running=0,background=0;
+        const pump=()=>{
+            while(running<limit){
+                const waiting=[...entries].filter(e=>!e.started&&e.subs.size);
+                const e=waiting.find(e=>e.priority===0)|| (background<Math.max(1,limit-1)?waiting[0]:null);
+                if(!e)return;
+                e.started=true;e.background=e.priority!==0;running++;if(e.background)background++;
+                const notify=(id,event)=>{e.retryEvent=event?{id,event}:null;for(const sub of e.subs){try{sub.retry?.(id,event);}catch{}}};
+                void read({...e.source,signal:e.ac.signal,onRetry:notify},e.start,e.end).then(
+                    bytes=>finish(e,null,bytes),error=>finish(e,error));
+            }
+        };
+        function finish(e,error,bytes){
+            entries.delete(e);running--;if(e.background)background--;
+            for(const sub of e.subs){sub.cleanup();try{if(error)sub.reject(error);else if(!sub.valid())sub.reject(abortError());else sub.resolve(bytes.subarray(sub.start-e.start,sub.end-e.start+1));}catch(err){sub.reject(err);}}
+            e.subs.clear();pump();
+        }
+        function subscribe(source,start,end,valid=()=>true){
+            if(source.signal?.aborted||!valid())return Promise.reject(abortError());
+            // Only a strong, validated version can share bytes. URL is part of
+            // identity so changes to the authorized media source stay isolated.
+            const v=source.version,identity=v&&/^"[^"\r\n]+"$/.test(v.etag)&&Number.isSafeInteger(v.total)&&v.total>end&&!source.onRangeInfo?JSON.stringify([source.url,v.etag,v.total]):null;
+            // Split only around already queued/in-flight bytes. No speculative
+            // expansion, and cap assembly size to subtitle-range limits.
+            const covering=identity&&[...entries].find(x=>x.identity===identity&&!x.ac.signal.aborted&&x.start<=start&&x.end>=end);
+            const overlap=!covering&&identity&&end-start<262144&&[...entries].find(x=>x.identity===identity&&!x.ac.signal.aborted&&x.start<=end&&x.end>=start&&!(x.start<=start&&x.end>=end));
+            if(overlap){
+                const a=Math.max(start,overlap.start),b=Math.min(end,overlap.end),parts=[];
+                const ac=new AbortController(),relay=()=>ac.abort();source.signal?.addEventListener('abort',relay,{once:true});
+                const scoped={...source,signal:ac.signal};
+                parts.push([a,b]);if(start<a)parts.push([start,a-1]);if(b<end)parts.push([b+1,end]);
+                return Promise.all(parts.map(async ([lo,hi])=>[lo,await subscribe(scoped,lo,hi,valid)]))
+                    .then(chunks=>{const out=new Uint8Array(end-start+1);for(const [lo,bytes] of chunks)out.set(bytes,lo-start);return out;})
+                    .catch(error=>{ac.abort();throw error;}).finally(()=>source.signal?.removeEventListener('abort',relay));
+            }
+            const priority=source.priority==='background'?1:0;
+            let e=covering;
+            if(!e){e={identity,source:{url:source.url,version:v,onRangeInfo:source.onRangeInfo},start,end,priority,started:false,ac:new AbortController(),subs:new Set()};entries.add(e);}
+            e.priority=Math.min(e.priority,priority);
+            return new Promise((resolve,reject)=>{
+                const sub={start,end,resolve,reject,valid,priority,retry:source.onRetry,cleanup:()=>source.signal?.removeEventListener('abort',abort)};
+                const abort=()=>{sub.cleanup();e.subs.delete(sub);if(e.subs.size)e.priority=Math.min(...[...e.subs].map(x=>x.priority));if(e.retryEvent){try{sub.retry?.(e.retryEvent.id,null);}catch{}}reject(abortError());if(!e.subs.size){entries.delete(e);e.ac.abort();}pump();};
+                e.subs.add(sub);source.signal?.addEventListener('abort',abort,{once:true});if(e.retryEvent){try{sub.retry?.(e.retryEvent.id,e.retryEvent.event);}catch{}}pump();
+            });
+        }
+        return subscribe;
     }
     // Module: storage/idb.mjs
     // Storage infrastructure shared by subtitle data and renderer assets. A
@@ -276,15 +278,24 @@
     // Versioned disk cache: no playback URL, credentials or translated cues stored.
     const DISK_NAME = 'qds-embedded-cache-v1', DISK_LIMIT = 128 * MiB, DISK_TTL = 30 * 86400000;
     let diskEpoch = 0, diskRevision = 0;
-    // A single durable deletion fence avoids unbounded per-video tombstones.
-    // It conservatively invalidates outstanding writes to unrelated scopes too,
-    // without removing any unrelated data. Stored outside the LRU catalog.
-    const DISK_FENCE = '!deletion-generation';
+    // Bounded deletion journal in the same transaction as the data. A slow
+    // writer older than the retained history is rejected conservatively.
+    const DISK_FENCE = '!deletion-generation', FENCE_LIMIT=256;
+    async function diskFenceState(data) {
+        const record=await idbReq(data.get(DISK_FENCE));
+        if(Number.isSafeInteger(record))return {seq:record,floor:record,changes:[]};
+        return record&&Number.isSafeInteger(record.seq)&&Number.isSafeInteger(record.floor)&&Array.isArray(record.changes)?record:{seq:0,floor:0,changes:[]};
+    }
     async function diskFence() {
-        return diskRun('readonly', async data => (await idbReq(data.get(DISK_FENCE))) ?? 0);
+        return diskRun('readonly', async data => (await diskFenceState(data)).seq);
     }
     function scopeMatches(key, asset, track) {
         return key.startsWith(asset + ':') && (track == null || key.startsWith(`${asset}:track:${track}:`));
+    }
+    async function diskWriteAllowed(data,key,fence) {
+        if(fence===undefined)return true;
+        const state=await diskFenceState(data);
+        return Number.isSafeInteger(fence)&&fence>=state.floor&&fence<=state.seq&&!state.changes.some(c=>c.seq>fence&&scopeMatches(key,c.asset,c.track));
     }
     async function diskScopes() {
         return diskRun('readonly', async (data, cat) => {
@@ -302,16 +313,25 @@
     }
     async function diskDeleteScope(asset, track=null) {
         if (!/^[a-f0-9]{64}$/.test(asset) || (track!==null && (!Number.isSafeInteger(track)||track<0))) return false;
-        return diskDeleteMatching(key=>scopeMatches(key,asset,track));
+        return diskDeleteMatching(asset,track);
     }
-    async function diskDeleteMatching(matches) {
-        diskEpoch++; diskRevision++;
-        return diskRun('readwrite', async (data,cat)=>{
-            const fence=(await idbReq(data.get(DISK_FENCE)))??0;
-            for (const e of await idbReq(cat.getAll())) if(matches(e.key)){data.delete(e.key);cat.delete(e.key);}
-            data.put(fence+1,DISK_FENCE);
+    async function diskDeleteMatching(asset=null,track=null) {
+        if(asset===null)diskEpoch++;
+        const result=await diskRun('readwrite', async (data,cat)=>{
+            const state=await diskFenceState(data);state.seq++;
+            if(asset===null){data.clear();cat.clear();state.floor=state.seq;state.changes=[];}
+            else {
+                const prefix=track===null?asset+':':`${asset}:track:${track}:`;
+                const range=IDBKeyRange.bound(prefix,prefix+'\uffff');
+                for(const e of await idbReq(cat.getAll(range)))if(scopeMatches(e.key,asset,track)){data.delete(e.key);cat.delete(e.key);}
+                state.changes.push({seq:state.seq,asset,track});
+                while(state.changes.length>FENCE_LIMIT)state.floor=state.changes.shift().seq;
+            }
+            data.put(state,DISK_FENCE);
             return true;
         });
+        if(result)diskRevision++;
+        return result;
     }
     const openSubtitleDb = createIdbConnection(DISK_NAME, db => {
         db.createObjectStore('data'); db.createObjectStore('catalog', {keyPath:'key'});
@@ -344,21 +364,21 @@
         const result = await diskRun('readwrite', async (data, cat) => {
             if (epoch !== diskEpoch)
                 return false;
-            const currentFence = (await idbReq(data.get(DISK_FENCE))) ?? 0;
-            if (fence !== undefined && fence !== currentFence) return false;
+            if (!await diskWriteAllowed(data,key,fence)) return false;
             const entries = await idbReq(cat.getAll());
             if (epoch !== diskEpoch)
                 return false;
             // Playback and export may write the same raw window concurrently.
             // Preserve both sets in the same transaction; do not merge expired entries.
             let unchanged=false;
-            if (Array.isArray(value) && /:track:\d+:window:\d+$/.test(key) && entries.some(e=>e.key===key && Date.now()-e.at<=DISK_TTL)) {
+            const previous=entries.find(e=>e.key===key && Date.now()-e.at<=DISK_TTL);
+            if (Array.isArray(value) && /:track:\d+:window:\d+$/.test(key) && previous) {
                 const prior=await idbReq(data.get(key));
                 if (Array.isArray(prior)) {
                     const merged=new Map(prior.filter(e=>Array.isArray(e)&&e.length===2&&typeof e[0]==='string'&&typeof e[1]==='string'));
                     unchanged=merged.size===prior.length&&value.every(([k,v])=>merged.has(k)&&merged.get(k)===v);
-                    for(const [k,v] of value)merged.set(k,v);
-                    value=[...merged];bytes=new TextEncoder().encode(JSON.stringify(value)).length+256;
+                    if(unchanged)bytes=previous.bytes;
+                    else {for(const [k,v] of value)merged.set(k,v);value=[...merged];bytes=new TextEncoder().encode(JSON.stringify(value)).length+256;}
                 }
             }
             if (epoch !== diskEpoch || bytes>DISK_LIMIT) return false;
@@ -391,7 +411,7 @@
         if(result)diskRevision++;
         return result;
     }
-    async function diskDrop(key, fence = undefined) { const result=await diskRun('readwrite', async (data, cat) => { if(fence!==undefined && fence!==((await idbReq(data.get(DISK_FENCE)))??0))return false; data.delete(key); cat.delete(key); return true; }); if(result)diskRevision++; return result; }
+    async function diskDrop(key, fence = undefined) { const result=await diskRun('readwrite', async (data, cat) => { if(!await diskWriteAllowed(data,key,fence))return false; data.delete(key); cat.delete(key); return true; }); if(result)diskRevision++; return result; }
     async function diskStats() { return diskRun('readwrite', async (data, cat) => { let bytes = 0, count = 0; const assets = new Set(); for (const e of await idbReq(cat.getAll())) {
         if (Date.now() - e.at > DISK_TTL) {
             data.delete(e.key);
@@ -402,7 +422,7 @@
         count++;
         assets.add(e.key.split(':')[0]);
     } return { bytes, count, assets: assets.size }; }); }
-    async function diskClear() { return diskDeleteMatching(()=>true); }
+    async function diskClear() { return diskDeleteMatching(); }
     // Read only this validated media version, without touching LRU timestamps.
     // Validate the actual stored samples against their timeline window; old
     // caches need no migration and missing/corrupt records never count as hits.
@@ -2059,8 +2079,7 @@
                     const source = { url: s.url, signal: s.life.signal, onRetry: (id, event) => progressRetry(s, 'metadata', token, id, event) };
                     let version = null;
                     source.onRangeInfo = info => { version = info; };
-                    const fence = await diskFence();
-                    const head = await readRange(source, 0, 15, () => active(s));
+                    const [fence,head] = await Promise.all([diskFence(),readRange(source,0,15,()=>active(s))]);
                     delete source.onRangeInfo;
                     ensure(s);
                     const key = await assetKey(s.fid, s.url, version);
@@ -2102,7 +2121,7 @@
                     }
                     ensure(s);
                     status(s, s.meta.tracks.length ? `检测到 ${s.meta.tracks.length} 条内嵌字幕${s.diskHit ? '（缓存）' : ''}` : '未找到内嵌字幕');
-                    if (['export','cache'].includes(viewState.menuPage)) render();
+                    if (['export','cache','cacheManage'].includes(viewState.menuPage)) render();
                     return s.meta;
                 }
                 finally {
@@ -2111,7 +2130,7 @@
             })().catch(e => { s.metaPromise = null; if (active(s)) {
                 s.metaError = e.message;
                 status(s, `内嵌字幕检测失败：${e.message}（可手动重试）`);
-                if(['export','cache'].includes(viewState.menuPage))render();
+                if(['export','cache','cacheManage'].includes(viewState.menuPage))render();
             } throw e; });
         }
         return s.metaPromise;
@@ -2178,6 +2197,9 @@
             const fence = await diskFence();
             for (const n of missing) {
                 failedWindow = n;s.loadingWindow=n;
+                const now=Math.max(0,s.video.currentTime-s.offset),nowWin=Math.floor(now/WINDOW);
+                const stillNeeded=preloadWindows(now,s.video.playbackRate,s.rangeLatency,{paused:s.video.paused,prime:s.loadingPrime&&s.loadingOrigin===nowWin,duration});
+                if(!stillNeeded.includes(n)){s.queued=true;break;}
                 if (ac.signal.aborted)
                     throw cancelled();
                 const diskKey = s.diskAsset && cacheEpoch === diskEpoch ? windowKey(s.diskAsset, id, n) : null;
@@ -2882,8 +2904,10 @@
     function trackCacheRow(row,id) {
         row.classList.add('track-cache-row');
         const titleNode=document.createElement('span');titleNode.className='track-cache-title';titleNode.textContent=row.textContent;
-        const badge=document.createElement('span');badge.className='track-cache-state';badge.dataset.cacheTrack=String(id);badge.textContent='检测中…';
-        row.replaceChildren(titleNode,badge);
+        row.replaceChildren(titleNode,trackCacheBadge(id));
+    }
+    function trackCacheBadge(id) {
+        const badge=document.createElement('span');badge.className='track-cache-state';badge.dataset.cacheTrack=String(id);badge.textContent='检测中…';return badge;
     }
     function paintTrackCoverage(root,state) {
         const sh=runtimeState.host?.shadowRoot;
@@ -2905,7 +2929,7 @@
     // Only scan when a track menu is visible. Reuse the disk snapshot across
     // redraws; periodically recheck TTL/other tabs, or sooner after local writes.
     function updateTrackCache(root,force=false) {
-        if(!runtimeState.open||!active(root)||!root.meta||!['embedded','export','cache'].includes(viewState.menuPage))return;
+        if(!runtimeState.open||!active(root)||!root.meta||!['embedded','export','cache','cacheManage'].includes(viewState.menuPage))return;
         const state=coverageView(root),now=Date.now();
         if(state.epoch!==diskEpoch||state.asset!==root.diskAsset){state.counts.clear();state.disk=null;state.diskAt=0;state.epoch=diskEpoch;state.asset=root.diskAsset;}
         if(force||now-state.at>=1000){
@@ -2917,11 +2941,11 @@
         if(state.pending||now-state.diskAt<3000||(state.revision===diskRevision&&now-state.diskAt<30000))return;
         state.pending=true;state.diskAt=now;
         const revision=diskRevision,epoch=diskEpoch,asset=root.diskAsset;
-        void diskCoverage(asset,state.indexes,()=>active(root)&&runtimeState.open&&['embedded','export','cache'].includes(viewState.menuPage)).then(result=>{
+        void diskCoverage(asset,state.indexes,()=>active(root)&&runtimeState.open&&['embedded','export','cache','cacheManage'].includes(viewState.menuPage)).then(result=>{
             if(!active(root)||epoch!==diskEpoch||asset!==root.diskAsset){state.diskAt=0;return;}
             if(revision!==diskRevision)return;
             state.disk=result;state.revision=revision;
-            if(runtimeState.open&&['embedded','export','cache'].includes(viewState.menuPage))paintTrackCoverage(root,state);
+            if(runtimeState.open&&['embedded','export','cache','cacheManage'].includes(viewState.menuPage))paintTrackCoverage(root,state);
         }).catch(()=>{state.disk=null;}).finally(()=>{state.pending=false;});
     }
     // Module: ui/track-jobs.mjs
@@ -3004,6 +3028,8 @@
     .setting-head [data-export-cancel]:disabled{opacity:.35;cursor:default}
     .settings.cache-row{gap:8px}
     .cache-row>span{flex:none;white-space:nowrap}
+    .cache-management .cache-row>span{flex:1;min-width:0;white-space:normal;overflow-wrap:anywhere}
+    .cache-management .cache-row>button{flex:none;width:auto}
     .cache-controls{display:flex;align-items:center;justify-content:flex-end;gap:8px;min-width:0}
     .memory-switch{position:relative;flex:none;width:44px;height:22px;padding:0;border:1px solid transparent;border-radius:100px;background:#52565e;transition:background-color .15s ease}
     .memory-switch::after{content:"";position:absolute;top:1px;left:1px;width:18px;height:18px;border-radius:50%;background:#fff;transition:transform .15s ease}
@@ -3226,7 +3252,7 @@
     }
     function renderCacheManage(root,p) {
         const head=node('div','setting-head');head.append(button('‹ 缓存管理',()=>navigateSettings('storage')));p.append(head);
-        const list=node('div');p.append(list);
+        const list=node('div','cache-management');p.append(list);
         const refresh=async()=>{
             const scopes=await diskScopes();if(!list.isConnected)return;
             list.replaceChildren();
@@ -3234,7 +3260,8 @@
             if(!scopes.length){list.append(node('div','settings','暂无持久化字幕缓存'));return;}
             const remove=async(asset,id)=>{
                 if(!confirm('删除此范围的持久化缓存？已加载的字幕不受影响。'))return;
-                if(!await diskDeleteScope(asset,id)){list.append(node('div','settings','删除失败'));return;}
+                for(const b of list.querySelectorAll('button'))b.disabled=true;
+                if(!await diskDeleteScope(asset,id)){list.append(node('div','settings','删除失败'));for(const b of list.querySelectorAll('button'))b.disabled=false;return;}
                 await refresh();
             };
             scopes.sort((a,b)=>Number(b.asset===root.diskAsset)-Number(a.asset===root.diskAsset)||b.bytes-a.bytes);
@@ -3242,13 +3269,14 @@
                 const current=e.asset===root.diskAsset;
                 const name=current?'当前视频':`媒体版本 ${e.asset.slice(0,12)}`;
                 const section=node('div','settings cache-row');section.title=e.asset;
-                section.append(node('span','',name),button(`${formatCacheSize(e.bytes)} · 删除`,()=>void remove(e.asset,null)));list.append(section);
+                const del=button(`${formatCacheSize(e.bytes)} · 删除`,()=>void remove(e.asset,null));del.setAttribute('aria-label','删除'+name+'全部缓存');del.dataset.cacheDeleteAsset=e.asset;section.append(node('span','',name),del);list.append(section);
                 for(const t of e.tracks){
                     const track=current&&root.meta?.tracks.find(x=>x.id===t.id);
-                    const row=node('div','settings cache-row');row.append(node('span','',track?title(track):`轨道 ${t.id}`),button(`${formatCacheSize(t.bytes)} · 删除`,()=>void remove(e.asset,t.id)));
+                    const row=node('div','settings cache-row'),label=node('span','',track?title(track):`轨道 ${t.id}`);if(track?.codec==='tx3g')label.append(document.createElement('br'),trackCacheBadge(t.id));const delTrack=button(`${formatCacheSize(t.bytes)} · 删除`,()=>void remove(e.asset,t.id));delTrack.setAttribute('aria-label',`删除${name} ${track?title(track):'轨道 '+t.id}缓存`);delTrack.dataset.cacheDeleteTrack=String(t.id);delTrack.dataset.cacheAsset=e.asset;row.append(label,delTrack);
                     row.title=`${t.windows} 个已存储窗口（不代表完整覆盖率）`;list.append(row);
                 }
             }
+            updateTrackCache(root,true);fitPanel();
         };void refresh();
     }
     const formatCacheSize=bytes=>bytes===0?'0 B':bytes<1024?`${bytes} B`:bytes<MiB?`${(bytes/1024).toFixed(1)} KiB`:`${(bytes/MiB).toFixed(1)} MiB`;

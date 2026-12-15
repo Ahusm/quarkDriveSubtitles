@@ -14,8 +14,10 @@ import { viewState } from './style.mjs';
     function trackCacheRow(row,id) {
         row.classList.add('track-cache-row');
         const titleNode=document.createElement('span');titleNode.className='track-cache-title';titleNode.textContent=row.textContent;
-        const badge=document.createElement('span');badge.className='track-cache-state';badge.dataset.cacheTrack=String(id);badge.textContent='检测中…';
-        row.replaceChildren(titleNode,badge);
+        row.replaceChildren(titleNode,trackCacheBadge(id));
+    }
+    function trackCacheBadge(id) {
+        const badge=document.createElement('span');badge.className='track-cache-state';badge.dataset.cacheTrack=String(id);badge.textContent='检测中…';return badge;
     }
     function paintTrackCoverage(root,state) {
         const sh=runtimeState.host?.shadowRoot;
@@ -37,7 +39,7 @@ import { viewState } from './style.mjs';
     // Only scan when a track menu is visible. Reuse the disk snapshot across
     // redraws; periodically recheck TTL/other tabs, or sooner after local writes.
     function updateTrackCache(root,force=false) {
-        if(!runtimeState.open||!active(root)||!root.meta||!['embedded','export','cache'].includes(viewState.menuPage))return;
+        if(!runtimeState.open||!active(root)||!root.meta||!['embedded','export','cache','cacheManage'].includes(viewState.menuPage))return;
         const state=coverageView(root),now=Date.now();
         if(state.epoch!==diskEpoch||state.asset!==root.diskAsset){state.counts.clear();state.disk=null;state.diskAt=0;state.epoch=diskEpoch;state.asset=root.diskAsset;}
         if(force||now-state.at>=1000){
@@ -49,12 +51,12 @@ import { viewState } from './style.mjs';
         if(state.pending||now-state.diskAt<3000||(state.revision===diskRevision&&now-state.diskAt<30000))return;
         state.pending=true;state.diskAt=now;
         const revision=diskRevision,epoch=diskEpoch,asset=root.diskAsset;
-        void diskCoverage(asset,state.indexes,()=>active(root)&&runtimeState.open&&['embedded','export','cache'].includes(viewState.menuPage)).then(result=>{
+        void diskCoverage(asset,state.indexes,()=>active(root)&&runtimeState.open&&['embedded','export','cache','cacheManage'].includes(viewState.menuPage)).then(result=>{
             if(!active(root)||epoch!==diskEpoch||asset!==root.diskAsset){state.diskAt=0;return;}
             if(revision!==diskRevision)return;
             state.disk=result;state.revision=revision;
-            if(runtimeState.open&&['embedded','export','cache'].includes(viewState.menuPage))paintTrackCoverage(root,state);
+            if(runtimeState.open&&['embedded','export','cache','cacheManage'].includes(viewState.menuPage))paintTrackCoverage(root,state);
         }).catch(()=>{state.disk=null;}).finally(()=>{state.pending=false;});
     }
 
-export { trackCacheRow, updateTrackCache };
+export { trackCacheBadge, trackCacheRow, updateTrackCache };

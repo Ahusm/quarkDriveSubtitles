@@ -9,7 +9,7 @@ hooks='''
     const store=(map,cat=false)=>({get:k=>map.get(k),getAll:()=>Array.from(map.values()),put:(v,k)=>map.set(cat?v.key:k,v),delete:k=>map.delete(k),clear:()=>map.clear()});
     idbReq=r=>Promise.resolve(r);
     diskRun=async(mode,fn)=>fn(store(testData),store(testCatalog,true));
-    assetKey=async()=> 'fixture-asset';
+    assetKey=async()=> 'a'.repeat(64);
     window.audit={data:testData,catalog:testCatalog,root:()=>runtimeState.session,epoch:()=>diskEpoch,clear:diskClear,put:diskPut,status:msg=>status(runtimeState.session,msg),load:()=>loadWindow(runtimeState.session,true),activate:()=>embedded(runtimeState.session,runtimeState.session.meta.tracks[0].id)};
 '''
 assert source.count('    startBrowser();')==1
@@ -25,7 +25,7 @@ with sync_playwright() as pw:
  p.wait_for_function('audit.root().meta?.tracks.length===2')
  h.locator('.parent[data-kind=embedded]').hover();h.locator('[data-track-id]').first.click()
  p.wait_for_function('audit.root().ready.has(0)&&audit.root().ready.has(1)');p.wait_for_function('[...audit.data.keys()].some(k=>k.endsWith(":window:0"))');check(True,'playback initially populates fake persistent cache')
- button('字幕设置 ›').click();button('存储与自动化 ›').click();p.on('dialog',lambda d:d.accept());button('清空字幕缓存').click();p.wait_for_function('audit.catalog.size===0');check(p.evaluate('audit.root().diskAsset')=='fixture-asset','clearing does not discard immutable media cache identity')
+ button('字幕设置 ›').click();button('存储与自动化 ›').click();p.on('dialog',lambda d:d.accept());button('清空字幕缓存').click();p.wait_for_function('audit.catalog.size===0');check(p.evaluate('audit.root().diskAsset')=='a'*64,'clearing does not discard immutable media cache identity')
  check(p.evaluate('document.querySelector("video").textTracks[0].cues.length>0'),'clear leaves visible cues intact')
  check(p.evaluate('''async()=>!(await audit.put('old',new ArrayBuffer(1),1,audit.epoch()-1))'''),'old epoch cannot write after clear')
  button('‹ 存储与自动化').click();button('高级样式 ›').click();h.get_by_label('描边粗细').evaluate('e=>{window.oldSlider=e}');p.evaluate('audit.status("后台字幕加载完成")');check(p.evaluate('oldSlider.isConnected'),'background status does not replace active editor')
@@ -33,4 +33,13 @@ with sync_playwright() as pw:
  # even though all raw samples were previously downloaded before clearing.
  p.evaluate('async()=>{await audit.activate()}');p.wait_for_function('[...audit.data.keys()].some(k=>k.endsWith(":window:0"))');check(True,'cached RAM samples are written to new disk generation on next playback load')
  check(p.evaluate('oldSlider.isConnected'),'async subtitle activation preserves advanced editor controls')
+ # Verify new management UI, scoped deletion, and preserved active cues.
+ button('‹ 高级样式').click();button('存储与自动化 ›').click()
+ p.evaluate('async()=>await audit.put("b".repeat(64)+":track:42:window:0",[["1:2",""]],300)')
+ button('按视频及轨道管理缓存 ›').click()
+ selected=h.locator('[data-cache-delete-track][data-cache-asset="'+'a'*64+'"]');selected.first.wait_for()
+ check(h.locator('[data-cache-track]').count()>=1,'management page shows current track coverage')
+ selected.first.click();selected.first.wait_for(state='detached')
+ check(p.evaluate('audit.catalog.has("b".repeat(64)+":track:42:window:0")'),'scoped UI deletion preserves other video')
+ check(p.evaluate('document.querySelector("video").textTracks[0].cues.length>0'),'scoped UI deletion preserves loaded subtitles')
  check(not errs,'no browser exceptions');b.close()

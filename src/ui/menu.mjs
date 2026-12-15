@@ -1,4 +1,4 @@
-import { trackCacheRow, updateTrackCache } from './track-cache.mjs';
+import { trackCacheBadge, trackCacheRow, updateTrackCache } from './track-cache.mjs';
 import { HOST_ID, runtimeState } from '../browser/runtime.mjs';
 import { closeDialog, fitPanel, hideSub, isSettingsPage, navigateSettings, openCloud, scheduleHoverClose, setOpen } from './geometry.mjs';
 import { applyStyle, button, node, viewState } from './style.mjs';
@@ -78,6 +78,8 @@ import { showProgress } from './progress.mjs';
     .setting-head [data-export-cancel]:disabled{opacity:.35;cursor:default}
     .settings.cache-row{gap:8px}
     .cache-row>span{flex:none;white-space:nowrap}
+    .cache-management .cache-row>span{flex:1;min-width:0;white-space:normal;overflow-wrap:anywhere}
+    .cache-management .cache-row>button{flex:none;width:auto}
     .cache-controls{display:flex;align-items:center;justify-content:flex-end;gap:8px;min-width:0}
     .memory-switch{position:relative;flex:none;width:44px;height:22px;padding:0;border:1px solid transparent;border-radius:100px;background:#52565e;transition:background-color .15s ease}
     .memory-switch::after{content:"";position:absolute;top:1px;left:1px;width:18px;height:18px;border-radius:50%;background:#fff;transition:transform .15s ease}
@@ -300,7 +302,7 @@ import { showProgress } from './progress.mjs';
     }
     function renderCacheManage(root,p) {
         const head=node('div','setting-head');head.append(button('‹ 缓存管理',()=>navigateSettings('storage')));p.append(head);
-        const list=node('div');p.append(list);
+        const list=node('div','cache-management');p.append(list);
         const refresh=async()=>{
             const scopes=await diskScopes();if(!list.isConnected)return;
             list.replaceChildren();
@@ -308,7 +310,8 @@ import { showProgress } from './progress.mjs';
             if(!scopes.length){list.append(node('div','settings','暂无持久化字幕缓存'));return;}
             const remove=async(asset,id)=>{
                 if(!confirm('删除此范围的持久化缓存？已加载的字幕不受影响。'))return;
-                if(!await diskDeleteScope(asset,id)){list.append(node('div','settings','删除失败'));return;}
+                for(const b of list.querySelectorAll('button'))b.disabled=true;
+                if(!await diskDeleteScope(asset,id)){list.append(node('div','settings','删除失败'));for(const b of list.querySelectorAll('button'))b.disabled=false;return;}
                 await refresh();
             };
             scopes.sort((a,b)=>Number(b.asset===root.diskAsset)-Number(a.asset===root.diskAsset)||b.bytes-a.bytes);
@@ -316,13 +319,14 @@ import { showProgress } from './progress.mjs';
                 const current=e.asset===root.diskAsset;
                 const name=current?'当前视频':`媒体版本 ${e.asset.slice(0,12)}`;
                 const section=node('div','settings cache-row');section.title=e.asset;
-                section.append(node('span','',name),button(`${formatCacheSize(e.bytes)} · 删除`,()=>void remove(e.asset,null)));list.append(section);
+                const del=button(`${formatCacheSize(e.bytes)} · 删除`,()=>void remove(e.asset,null));del.setAttribute('aria-label','删除'+name+'全部缓存');del.dataset.cacheDeleteAsset=e.asset;section.append(node('span','',name),del);list.append(section);
                 for(const t of e.tracks){
                     const track=current&&root.meta?.tracks.find(x=>x.id===t.id);
-                    const row=node('div','settings cache-row');row.append(node('span','',track?title(track):`轨道 ${t.id}`),button(`${formatCacheSize(t.bytes)} · 删除`,()=>void remove(e.asset,t.id)));
+                    const row=node('div','settings cache-row'),label=node('span','',track?title(track):`轨道 ${t.id}`);if(track?.codec==='tx3g')label.append(document.createElement('br'),trackCacheBadge(t.id));const delTrack=button(`${formatCacheSize(t.bytes)} · 删除`,()=>void remove(e.asset,t.id));delTrack.setAttribute('aria-label',`删除${name} ${track?title(track):'轨道 '+t.id}缓存`);delTrack.dataset.cacheDeleteTrack=String(t.id);delTrack.dataset.cacheAsset=e.asset;row.append(label,delTrack);
                     row.title=`${t.windows} 个已存储窗口（不代表完整覆盖率）`;list.append(row);
                 }
             }
+            updateTrackCache(root,true);fitPanel();
         };void refresh();
     }
     const formatCacheSize=bytes=>bytes===0?'0 B':bytes<1024?`${bytes} B`:bytes<MiB?`${(bytes/1024).toFixed(1)} KiB`:`${(bytes/MiB).toFixed(1)} MiB`;

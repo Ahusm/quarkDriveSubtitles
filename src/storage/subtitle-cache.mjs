@@ -6,15 +6,24 @@ import { createIdbConnection, idbReq, runIdbTransaction } from './idb.mjs';
     // Versioned disk cache: no playback URL, credentials or translated cues stored.
     const DISK_NAME = 'qds-embedded-cache-v1', DISK_LIMIT = 128 * MiB, DISK_TTL = 30 * 86400000;
     let diskEpoch = 0, diskRevision = 0;
-    // A single durable deletion fence avoids unbounded per-video tombstones.
-    // It conservatively invalidates outstanding writes to unrelated scopes too,
-    // without removing any unrelated data. Stored outside the LRU catalog.
-    const DISK_FENCE = '!deletion-generation';
+    // Bounded deletion journal in the same transaction as the data. A slow
+    // writer older than the retained history is rejected conservatively.
+    const DISK_FENCE = '!deletion-generation', FENCE_LIMIT=256;
+    async function diskFenceState(data) {
+        const record=await idbReq(data.get(DISK_FENCE));
+        if(Number.isSafeInteger(record))return {seq:record,floor:record,changes:[]};
+        return record&&Number.isSafeInteger(record.seq)&&Number.isSafeInteger(record.floor)&&Array.isArray(record.changes)?record:{seq:0,floor:0,changes:[]};
+    }
     async function diskFence() {
-        return diskRun('readonly', async data => (await idbReq(data.get(DISK_FENCE))) ?? 0);
+        return diskRun('readonly', async data => (await diskFenceState(data)).seq);
     }
     function scopeMatches(key, asset, track) {
         return key.startsWith(asset + ':') && (track == null || key.startsWith(`${asset}:track:${track}:`));
+    }
+    async function diskWriteAllowed(data,key,fence) {
+        if(fence===undefined)return true;
+        const state=await diskFenceState(data);
+        return Number.isSafeInteger(fence)&&fence>=state.floor&&fence<=state.seq&&!state.changes.some(c=>c.seq>fence&&scopeMatches(key,c.asset,c.track));
     }
     async function diskScopes() {
         return diskRun('readonly', async (data, cat) => {
@@ -32,16 +41,25 @@ import { createIdbConnection, idbReq, runIdbTransaction } from './idb.mjs';
     }
     async function diskDeleteScope(asset, track=null) {
         if (!/^[a-f0-9]{64}$/.test(asset) || (track!==null && (!Number.isSafeInteger(track)||track<0))) return false;
-        return diskDeleteMatching(key=>scopeMatches(key,asset,track));
+        return diskDeleteMatching(asset,track);
     }
-    async function diskDeleteMatching(matches) {
-        diskEpoch++; diskRevision++;
-        return diskRun('readwrite', async (data,cat)=>{
-            const fence=(await idbReq(data.get(DISK_FENCE)))??0;
-            for (const e of await idbReq(cat.getAll())) if(matches(e.key)){data.delete(e.key);cat.delete(e.key);}
-            data.put(fence+1,DISK_FENCE);
+    async function diskDeleteMatching(asset=null,track=null) {
+        if(asset===null)diskEpoch++;
+        const result=await diskRun('readwrite', async (data,cat)=>{
+            const state=await diskFenceState(data);state.seq++;
+            if(asset===null){data.clear();cat.clear();state.floor=state.seq;state.changes=[];}
+            else {
+                const prefix=track===null?asset+':':`${asset}:track:${track}:`;
+                const range=IDBKeyRange.bound(prefix,prefix+'\uffff');
+                for(const e of await idbReq(cat.getAll(range)))if(scopeMatches(e.key,asset,track)){data.delete(e.key);cat.delete(e.key);}
+                state.changes.push({seq:state.seq,asset,track});
+                while(state.changes.length>FENCE_LIMIT)state.floor=state.changes.shift().seq;
+            }
+            data.put(state,DISK_FENCE);
             return true;
         });
+        if(result)diskRevision++;
+        return result;
     }
     const openSubtitleDb = createIdbConnection(DISK_NAME, db => {
         db.createObjectStore('data'); db.createObjectStore('catalog', {keyPath:'key'});
@@ -74,21 +92,21 @@ import { createIdbConnection, idbReq, runIdbTransaction } from './idb.mjs';
         const result = await diskRun('readwrite', async (data, cat) => {
             if (epoch !== diskEpoch)
                 return false;
-            const currentFence = (await idbReq(data.get(DISK_FENCE))) ?? 0;
-            if (fence !== undefined && fence !== currentFence) return false;
+            if (!await diskWriteAllowed(data,key,fence)) return false;
             const entries = await idbReq(cat.getAll());
             if (epoch !== diskEpoch)
                 return false;
             // Playback and export may write the same raw window concurrently.
             // Preserve both sets in the same transaction; do not merge expired entries.
             let unchanged=false;
-            if (Array.isArray(value) && /:track:\d+:window:\d+$/.test(key) && entries.some(e=>e.key===key && Date.now()-e.at<=DISK_TTL)) {
+            const previous=entries.find(e=>e.key===key && Date.now()-e.at<=DISK_TTL);
+            if (Array.isArray(value) && /:track:\d+:window:\d+$/.test(key) && previous) {
                 const prior=await idbReq(data.get(key));
                 if (Array.isArray(prior)) {
                     const merged=new Map(prior.filter(e=>Array.isArray(e)&&e.length===2&&typeof e[0]==='string'&&typeof e[1]==='string'));
                     unchanged=merged.size===prior.length&&value.every(([k,v])=>merged.has(k)&&merged.get(k)===v);
-                    for(const [k,v] of value)merged.set(k,v);
-                    value=[...merged];bytes=new TextEncoder().encode(JSON.stringify(value)).length+256;
+                    if(unchanged)bytes=previous.bytes;
+                    else {for(const [k,v] of value)merged.set(k,v);value=[...merged];bytes=new TextEncoder().encode(JSON.stringify(value)).length+256;}
                 }
             }
             if (epoch !== diskEpoch || bytes>DISK_LIMIT) return false;
@@ -121,7 +139,7 @@ import { createIdbConnection, idbReq, runIdbTransaction } from './idb.mjs';
         if(result)diskRevision++;
         return result;
     }
-    async function diskDrop(key, fence = undefined) { const result=await diskRun('readwrite', async (data, cat) => { if(fence!==undefined && fence!==((await idbReq(data.get(DISK_FENCE)))??0))return false; data.delete(key); cat.delete(key); return true; }); if(result)diskRevision++; return result; }
+    async function diskDrop(key, fence = undefined) { const result=await diskRun('readwrite', async (data, cat) => { if(!await diskWriteAllowed(data,key,fence))return false; data.delete(key); cat.delete(key); return true; }); if(result)diskRevision++; return result; }
     async function diskStats() { return diskRun('readwrite', async (data, cat) => { let bytes = 0, count = 0; const assets = new Set(); for (const e of await idbReq(cat.getAll())) {
         if (Date.now() - e.at > DISK_TTL) {
             data.delete(e.key);
@@ -132,7 +150,7 @@ import { createIdbConnection, idbReq, runIdbTransaction } from './idb.mjs';
         count++;
         assets.add(e.key.split(':')[0]);
     } return { bytes, count, assets: assets.size }; }); }
-    async function diskClear() { return diskDeleteMatching(()=>true); }
+    async function diskClear() { return diskDeleteMatching(); }
     // Read only this validated media version, without touching LRU timestamps.
     // Validate the actual stored samples against their timeline window; old
     // caches need no migration and missing/corrupt records never count as hits.
