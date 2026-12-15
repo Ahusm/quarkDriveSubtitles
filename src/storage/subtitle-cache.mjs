@@ -1,0 +1,108 @@
+import { MiB } from '../core/transport.mjs';
+import { createIdbConnection, idbReq, runIdbTransaction } from './idb.mjs';
+
+    // ---- 02. Persistent cache ----
+    // Versioned disk cache: no playback URL, credentials or translated cues stored.
+    const DISK_NAME = 'qds-embedded-cache-v1', DISK_LIMIT = 128 * MiB, DISK_TTL = 30 * 86400000;
+    let diskEpoch = 0;
+    const openSubtitleDb = createIdbConnection(DISK_NAME, db => {
+        db.createObjectStore('data'); db.createObjectStore('catalog', {keyPath:'key'});
+    });
+    function diskOpen() { return openSubtitleDb(); }
+    // All read/write operations share one transaction so concurrent tabs cannot lose accounting.
+    function diskRun(mode, fn) { return runIdbTransaction(diskOpen, ['data','catalog'], mode, fn); }
+    async function diskGet(key) {
+        return diskRun('readwrite', async (data, cat) => {
+            const meta = await idbReq(cat.get(key));
+            if (!meta)
+                return null;
+            if (Date.now() - meta.at > DISK_TTL) {
+                data.delete(key);
+                cat.delete(key);
+                return null;
+            }
+            const value = await idbReq(data.get(key));
+            if (value === undefined) {
+                cat.delete(key);
+                return null;
+            }
+            meta.at = Date.now();
+            cat.put(meta);
+            return value;
+        });
+    }
+    async function diskPut(key, value, bytes, epoch = diskEpoch) {
+        if (epoch !== diskEpoch || !Number.isSafeInteger(bytes) || bytes <= 0 || bytes > DISK_LIMIT)
+            return false;
+        return diskRun('readwrite', async (data, cat) => {
+            if (epoch !== diskEpoch)
+                return false;
+            const entries = await idbReq(cat.getAll());
+            if (epoch !== diskEpoch)
+                return false;
+            // Playback and export may write the same raw window concurrently.
+            // Preserve both sets in the same transaction; do not merge expired entries.
+            if (Array.isArray(value) && /:track:\d+:window:\d+$/.test(key) && entries.some(e=>e.key===key && Date.now()-e.at<=DISK_TTL)) {
+                const prior=await idbReq(data.get(key));
+                if (Array.isArray(prior)) {
+                    const merged=new Map(prior.filter(e=>Array.isArray(e)&&e.length===2&&typeof e[0]==='string'&&typeof e[1]==='string'));
+                    for(const [k,v] of value)merged.set(k,v);
+                    value=[...merged];bytes=new TextEncoder().encode(JSON.stringify(value)).length+256;
+                }
+            }
+            if (epoch !== diskEpoch || bytes>DISK_LIMIT) return false;
+            let used = bytes;
+            const keep = [];
+            for (const e of entries) {
+                if (e.key === key)
+                    continue;
+                if (Date.now() - e.at > DISK_TTL) {
+                    data.delete(e.key);
+                    cat.delete(e.key);
+                }
+                else {
+                    used += e.bytes;
+                    keep.push(e);
+                }
+            }
+            keep.sort((a, b) => a.at - b.at);
+            for (const e of keep) {
+                if (used <= DISK_LIMIT)
+                    break;
+                data.delete(e.key);
+                cat.delete(e.key);
+                used -= e.bytes;
+            }
+            data.put(value, key);
+            cat.put({ key, bytes, at: Date.now() });
+            return true;
+        });
+    }
+    async function diskDrop(key) { return diskRun('readwrite', async (data, cat) => { data.delete(key); cat.delete(key); return true; }); }
+    async function diskStats() { return diskRun('readwrite', async (data, cat) => { let bytes = 0, count = 0; const assets = new Set(); for (const e of await idbReq(cat.getAll())) {
+        if (Date.now() - e.at > DISK_TTL) {
+            data.delete(e.key);
+            cat.delete(e.key);
+            continue;
+        }
+        bytes += e.bytes;
+        count++;
+        assets.add(e.key.split(':')[0]);
+    } return { bytes, count, assets: assets.size }; }); }
+    async function diskClear() { diskEpoch++; return diskRun('readwrite', async (data, cat) => { data.clear(); cat.clear(); return true; }); }
+    async function assetKey(fid, url, version) {
+        if (!/^[a-f0-9]{32}$/i.test(fid) || !version || !/^"[^"\r\n]+"$/.test(version.etag) || !Number.isSafeInteger(version.total) || version.total <= 0)
+            return null;
+        try {
+            const u = new URL(url);
+            const value = JSON.stringify([fid.toLowerCase(), u.hostname, u.pathname, version.etag, version.total]);
+            const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+            return [...new Uint8Array(hash)].map(x => x.toString(16).padStart(2, '0')).join('');
+        }
+        catch {
+            return null;
+        }
+    }
+    function windowKey(asset, id, n) { return `${asset}:track:${id}:window:${n}`; }
+
+export { diskEpoch, diskPut, diskOpen, diskGet, diskDrop, diskStats, diskClear, assetKey, windowKey, DISK_LIMIT };

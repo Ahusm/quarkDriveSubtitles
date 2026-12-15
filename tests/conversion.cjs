@@ -1,0 +1,21 @@
+const assert=require('node:assert/strict'), fs=require('fs');
+const n=require('./target.cjs');
+let tests=0;function ok(label,f){f();console.log('PASS',label);tests++}
+const conv=(s,mode)=>mode==='simplified'?s.replaceAll('繁體','繁体').replaceAll('測試','测试').replaceAll('風洞','风洞').replaceAll('流場','流场').replaceAll('總溫','总温'):s.replaceAll('繁体','繁體').replaceAll('测试','測試').replaceAll('风洞','風洞').replaceAll('流场','流場').replaceAll('总温','總溫');
+const base='\uFEFF[Script Info]\r\nTitle: 繁體測試\r\n[V4+ Styles]\r\nStyle: 繁體測試,繁體測試\r\n[Events]\r\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\n';
+const prefix='Dialogue: 0,0:00:00.00,0:00:10.00,繁體測試,繁體測試,0,0,0,繁體測試,';
+const run=(body,mode='simplified')=>n.convertAssDocument(base+prefix+body,mode,conv);
+ok('original exact, mixed line endings preserved',()=>{const a=base+prefix+'繁體測試\n'+prefix+'繁体测试\r';assert.equal(n.convertAssDocument(a,'original',()=>{throw Error()}),a);assert.equal(n.convertAssDocument(a,'simplified',conv),base+prefix+'繁体测试\n'+prefix+'繁体测试\r')});
+ok('only Dialogue body, comments and sections unchanged',()=>{const a=base+'Comment: 0,0:00:00.00,0:00:10.00,繁體測試,,0,0,0,,繁體測試\r\n'+prefix+'繁體測試\r\n[Fonts]\r\nfontname: 繁體測試';assert.equal(n.convertAssDocument(a,'simplified',conv),a.replace(prefix+'繁體測試',prefix+'繁体测试'))});
+ok('positions, font names, style resets, nested transforms, commas preserved',()=>{let tags=String.raw`{\fn繁體測試\r繁體測試\move(10,20,30,40)\t(0,1000,\clip(1,2,3,4)\frz180)\fad(100,200)}`;assert.equal(run(tags+'繁體測試,測試'),base+prefix+tags+'繁体测试,测试')});
+ok('karaoke segments and hard/soft newline, NBSP, escaped braces',()=>{let body=String.raw`{\k20}繁體{\kf40}測試\N繁體\n測試\h繁體\{測試\}`;let expected=String.raw`{\k20}繁体{\kf40}测试\N繁体\n测试\h繁体\{测试\}`;assert.equal(run(body),base+prefix+expected)});
+ok('vector mode and drawing baseline tag preserved, text after p0 converted',()=>{let body=String.raw`{\p1}m 0 0 l 100 100 繁體測試{\pbo2}m 0 0 繁體{\p0}繁體測試`;assert.equal(run(body),base+prefix+body.replace(/繁體測試$/,'繁体测试'))});
+ok('nested transform does not accidentally toggle drawing mode',()=>{let body=String.raw`{\t(0,1000,\p1\frz90)}繁體測試`;assert.equal(run(body),base+prefix+body.replace('繁體測試','繁体测试'))});
+ok('malformed unclosed override preserved',()=>{assert.equal(run('繁體測試{\\fn繁體測試'),base+prefix+'繁体测试{\\fn繁體測試')});
+ok('SSA Marked format and case insensitive events',()=>{let a='[events]\n format: Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n dialogue: Marked=0,0:00:00.00,0:00:01.00,繁體測試,,0,0,0,,繁體測試';assert.equal(n.convertAssDocument(a,'simplified',conv),a.replace(/繁體測試$/,'繁体测试'))});
+ok('unsupported or incomplete format left intact',()=>{let a='[Events]\nFormat: Text, Start, End\nDialogue: 繁體測試,0:00:00.00,0:00:01.00';assert.equal(n.convertAssDocument(a,'simplified',conv),a);assert.equal(n.convertAssDocument(base+'Dialogue: 0,繁體測試','simplified',conv),base+'Dialogue: 0,繁體測試')});
+ok('traditional direction and input retained',()=>{assert.equal(run('繁体测试,风洞流场总温','traditional'),base+prefix+'繁體測試,風洞流場總溫')});
+ok('missing OpenCC fails explicitly, not silent ASS success',()=>{delete global.OpenCC;assert.throws(()=>n.convertAssDocument(base+prefix+'繁體測試','simplified'),/OpenCC/)});
+ok('shared converter is invoked with proper directions',()=>{let opts=[];global.OpenCC={Converter:o=>{opts.push(o);return s=>conv(s,o.from==='t'?'simplified':'traditional')}};assert.equal(n.convertAssDocument(base+prefix+'繁體測試','simplified'),base+prefix+'繁体测试');assert.equal(n.convertAssDocument(base+prefix+'繁体测试','traditional'),base+prefix+'繁體測試');assert.deepEqual(opts,[{from:'t',to:'cn'},{from:'cn',to:'t'}]);});
+ok('original sample all tag blocks identical across modes',()=>{const a=fs.readFileSync(__dirname+'/fixtures/ASS-effects-test.ass','utf8');for(const m of ['simplified','traditional']){const b=n.convertAssDocument(a,m,conv);assert.deepEqual([...b.matchAll(/\{[^}]*\}/g)].map(x=>x[0]),[...a.matchAll(/\{[^}]*\}/g)].map(x=>x[0]));assert.notEqual(b,a)}});
+console.log(tests+' tests passed');

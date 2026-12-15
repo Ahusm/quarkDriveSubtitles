@@ -1,0 +1,14 @@
+{
+  "name": "quark-drive-subtitles",
+  "version": "0.4.0",
+  "private": true,
+  "description": "夸克网盘网页字幕增强脚本",
+  "license": "GPL-3.0-only",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "check": "node scripts/build.mjs --check",
+    "test": "npm run check && node scripts/test.mjs",
+    "test:browser": "npm run check && python tests/run_browser.py"
+  }
+}

@@ -1,0 +1,6 @@
+*.mjs text eol=lf
+*.cjs text eol=lf
+*.js text eol=lf
+*.py text eol=lf
+*.json text eol=lf
+*.mp4 binary

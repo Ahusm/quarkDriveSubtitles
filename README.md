@@ -1,0 +1,65 @@
+# 夸克网盘网页字幕增强
+
+为夸克网盘网页播放器提供内嵌 tx3g 字幕、外挂 SRT/VTT/ASS/SSA 字幕、同目录匹配、双字幕、字幕记忆、繁简转换、ASS 原始特效、字号缩放和 SRT 导出。
+
+## 安装
+
+安装 Tampermonkey 等兼容的用户脚本管理器，导入仓库根目录的 [`quark-drive-subtitles.user.js`](quark-drive-subtitles.user.js)。**只需这个单文件**，无需安装 Node.js 或下载源码。OpenCC 与可选 ASS 引擎资源仍按脚本中的固定版本加载；ASS 特效默认关闭。
+
+## 开发结构
+
+```text
+src/
+  userscript.meta.js     用户脚本元信息和权限
+  modules.json           构建清单（保持初始化顺序）
+  main.mjs               原生 ES Module 开发入口
+  core/                  通用传输、时间索引、转换、样式、身份与调度
+  parsers/               MP4/tx3g 和外挂字幕解析
+  services/              夸克文件 API、Range 提取、SRT 导出
+  storage/               IndexedDB 基础设施、字幕缓存、记忆
+  renderers/             原生 TextTrack、ASS 渲染器及引擎资源
+  browser/               播放器识别、会话、主副字幕控制、生命周期
+  ui/                    设置、菜单、几何、进度
+  test-api.mjs           供单元测试使用的核心函数公开入口
+scripts/
+  build.mjs              生成发布脚本
+  test.mjs               源码/发布脚本双路径单元测试
+tests/                  浏览器回归、单元测试及合成测试资源
+quark-drive-subtitles.user.js  自动生成的单文件发布产物
+```
+
+各模块采用标准 ES Module 的显式 named import/export。数据层（core/parsers/services/storage）不依赖浏览器或 UI，且无循环依赖。浏览器层仍存在会话、渲染和 UI 之间的协作循环，以延迟执行的函数和 `runtimeState`、`choiceState`、`viewState` 管理共享状态；后续可通过事件接口进一步拆解，当前迁移不改变播放器行为。
+
+### 构建和测试
+
+要求 Node.js 22 或以上。构建与单元测试不需要 npm 第三方包，不需要联网安装依赖。
+
+```sh
+npm run build
+npm run check
+npm test
+```
+
+- `build`：按照 `src/modules.json` 生成仓库根目录的单文件，保持用户脚本头和原 IIFE 隔离，无运行时模块加载器。
+- `check`：校验构建产物是否与源码一致。
+- `test`：同时测试原生 ESM 核心函数和最终发布文件，并检查公开函数一致性、浏览器模块依赖图。
+
+浏览器测试另外需要 Python 3、Playwright 与 Pillow：
+
+```sh
+python -m pip install -r tests/requirements.txt
+python -m playwright install chromium
+npm run test:browser
+```
+
+可设置环境变量 `QDS_CHROMIUM` 指定 Chromium 可执行文件、`QDS_BROWSER_WORKERS` 控制并发。测试使用合成 MP4、SRT、ASS 和模拟 Quark API、OpenCC、libass WASM 接口，不需要账号、Cookie 或真实视频地址；实际媒体播放、DOM、TextTrack、Canvas 与全屏容器由 Chromium 验证。真实 Quark 网页、WASM 渲染、跨刷新 IndexedDB 持久化仍需实机验收。
+
+### 修改约定
+
+1. 编辑 `src/` 源码，不直接修改根目录发布脚本。
+2. 新模块加入 `src/modules.json`，使用文件顶部的无别名 named import 与末尾的 `export { ... };`。当前零依赖静态链接器仅支持这种形式，模块顶层绑定名称在整个 bundle 中必须唯一；需要别名、npm 包或动态拆包时应迁移至标准 bundler。
+3. 避免在模块顶层访问尚未初始化的跨模块状态；浏览器模块初始化发生在重复实例检查之后。共享状态仅由明确的状态对象承载，独立字幕任务和渲染实例保持各自的生命周期。
+4. 修改版本时同步更新 `src/userscript.meta.js`、`package.json`，运行构建和测试。
+5. 提交源码、测试及生成后的 `quark-drive-subtitles.user.js`。验收后再创建版本标签和发布单文件。
+
+许可证：GPL-3.0，详见 [LICENSE](LICENSE)。

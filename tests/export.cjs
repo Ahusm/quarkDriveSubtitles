@@ -1,0 +1,21 @@
+const assert=require('node:assert/strict'),fs=require('node:fs');
+const n=require('./target.cjs');
+const buf=fs.readFileSync(__dirname+'/fixtures/fixture.mp4');let calls=0,fail=0;const url='https://media.quark.cn/test.mp4';
+let requestDelay=2,failAlways=false;global.GM_xmlhttpRequest=o=>{let done=false;const t=setTimeout(()=>{if(done)return;calls++;if(failAlways||fail>0){if(fail>0)fail--;o.onload({status:503,response:new ArrayBuffer(0),responseHeaders:''});return}const [a,b]=o.headers.Range.match(/\d+/g).map(Number);const bytes=Uint8Array.from(buf.subarray(a,b+1));o.onload({status:206,response:bytes.buffer,responseHeaders:`content-range: bytes ${a}-${b}/${buf.length}\r\netag: "fixture"`,finalUrl:o.url});},requestDelay);return{abort(){done=true;clearTimeout(t);o.onabort?.()}}};
+let count=0;async function ok(name,fn){await fn();console.log('PASS',name);count++}
+(async()=>{
+ const meta=n.parseMetadata((await n.readMoov({url},()=>true)).v),idx=meta.tracks.map(t=>n.indexTrack(meta,t));const source={url,version:{etag:'"fixture"',total:buf.length}};
+ let results=[];
+ await ok('both full tracks, exact original timeline and text',async()=>{for(let i=0;i<2;i++){const x=await n.collectSrt(source,idx[i]);assert.equal(x.count,2);assert.deepEqual(n.parseExternal(x.text,'x.srt'),n.parseExternal(fs.readFileSync(__dirname+'/fixtures/'+(meta.tracks[i].language==='eng'?'en':'zh')+'.srt','utf8'),'x.srt'));results.push(x)}});
+ await ok('rounding carry, negative clamp, multiline, empty cues',()=>{assert.equal(n.srtTime(3600001),'01:00:00,001');assert.equal(n.srtTime(60000),'00:01:00,000');assert.match(n.srtBlock({start:59.9996,end:60.0001,text:'line 1\n\nline 2'},1),/00:01:00,000 --> 00:01:00,001\r\nline 1\r\nline 2/);assert.match(n.srtBlock({start:-1,end:1,text:'x'},1),/00:00:00,000/);assert.equal(n.srtBlock({start:1,end:2,text:' \n'},1),'')});
+ await ok('cross-window cue once and edit-list repeated presentation preserved',async()=>{const x=idx[0][0];const index=[{...x,start:59,end:61},{...x,start:120,end:122}];const out=await n.collectSrt(source,index,{playbackCache:new Map([[`${x.offset}:${x.size}`,'same text']])});assert.deepEqual(n.parseExternal(out.text,'x.srt'),[{start:59,end:61,text:'same text'},{start:120,end:122,text:'same text'}]);});
+ await ok('disk windows reused without network, original cached text unchanged',async()=>{const saved=new Map();let calls0=calls;const x=await n.collectSrt(source,idx[0],{putWindow:async(n,e)=>saved.set(n,e)});assert.ok(calls>calls0);calls0=calls;const y=await n.collectSrt(source,idx[0],{getWindow:async n=>saved.get(n)});assert.equal(x.text,y.text);assert.equal(calls,calls0)});
+ await ok('playback memory cache is read-only',async()=>{const cache=new Map();await n.extract(source,idx[0],0,60,cache);const initial=[...cache];const x=await n.collectSrt(source,idx[0],{playbackCache:cache});assert.equal(x.text,results[0].text);assert.deepEqual([...cache],initial)});
+ await ok('progress monotonic reaches full, retries transient failure',async()=>{const events=[];fail=1;const x=await n.collectSrt(source,idx[0],{onProgress:(d,t)=>events.push([d,t])});assert.equal(x.text,results[0].text);assert.ok(events.every((e,i)=>!i||e[0]>=events[i-1][0]));assert.equal(events.at(-1)[0],events.at(-1)[1])});
+ await ok('cancel while request pending does not produce partial file',async()=>{requestDelay=100;const ac=new AbortController();const task=n.collectSrt({...source,signal:ac.signal},idx[0]);setTimeout(()=>ac.abort(),10);await assert.rejects(task,/取消/);requestDelay=2});
+ await ok('media version mismatch aborts',async()=>{await assert.rejects(n.collectSrt({...source,version:{...source.version,etag:'"different"'}},idx[0]),/版本已变化/)});
+ await ok('invalid session after cached read aborts',async()=>{let valid=true;await assert.rejects(n.collectSrt(source,idx[0],{valid:()=>valid,getWindow:async()=>{valid=false;return null}}),/取消|变化/)});
+ await ok('empty track rejected',async()=>await assert.rejects(n.collectSrt(source,[]),/没有可导出/));
+ await ok('filename keeps track identity and removes unsafe characters',()=>{const x=n.exportFilename('Movie: /?.mp4',{id:8,language:'chi',name:'繁体/中文'});assert.equal(x,'Movie_ __.chi.繁体_中文.track-8.srt')});
+ console.log(count+' export checks passed');
+})().catch(e=>{console.error(e);process.exitCode=1});

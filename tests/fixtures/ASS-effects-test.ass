@@ -1,0 +1,44 @@
+﻿[Script Info]
+; Original diagnostic subtitles for quarkDriveSubtitles v0.4.0-beta.1
+Title: ASS Effects Test
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+WrapStyle: 0
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,42,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,2,2,35,35,35,1
+Style: Header,Arial,30,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,2,1,8,20,20,20,1
+Style: Effect,Arial,60,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,4,3,5,20,20,20,1
+Style: Chinese,Microsoft YaHei,48,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,3,2,2,35,35,35,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 1,0:00:00.00,0:00:05.00,Header,,0,0,0,,ASS TEST 01/10 - Position and colors
+Dialogue: 0,0:00:00.00,0:00:05.00,Effect,,0,0,0,,{\an7\pos(40,100)\c&H0000FF&}RED / TOP LEFT
+Dialogue: 0,0:00:00.00,0:00:05.00,Effect,,0,0,0,,{\an3\pos(1240,620)\c&H00FF00&}GREEN / BOTTOM RIGHT
+Dialogue: 0,0:00:00.00,0:00:05.00,Chinese,,0,0,0,,繁體中文測試：字幕位置與顏色
+Dialogue: 1,0:00:05.00,0:00:10.00,Header,,0,0,0,,ASS TEST 02/10 - Outline and shadow
+Dialogue: 0,0:00:05.00,0:00:10.00,Effect,,0,0,0,,{\pos(640,280)\bord8\shad12\c&H00FFFF&\3c&HFF0000&\4c&H000000&}YELLOW / BLUE OUTLINE
+Dialogue: 0,0:00:05.00,0:00:10.00,Effect,,0,0,0,,{\pos(640,430)\bord0\shad0\i1\fs38}No outline / italic
+Dialogue: 1,0:00:10.00,0:00:15.00,Header,,0,0,0,,ASS TEST 03/10 - Fade in and out
+Dialogue: 0,0:00:10.00,0:00:15.00,Effect,,0,0,0,,{\pos(640,360)\fad(1500,1500)}FADE IN / OUT
+Dialogue: 1,0:00:15.00,0:00:20.00,Header,,0,0,0,,ASS TEST 04/10 - Movement
+Dialogue: 0,0:00:15.00,0:00:20.00,Effect,,0,0,0,,{\move(220,220,1060,530,0,5000)\c&HFFFF00&}MOVING
+Dialogue: 1,0:00:20.00,0:00:25.00,Header,,0,0,0,,ASS TEST 05/10 - Rotation and scaling
+Dialogue: 0,0:00:20.00,0:00:25.00,Effect,,0,0,0,,{\pos(640,360)\frz0\fscx50\fscy50\t(0,4500,\frz360\fscx170\fscy170)}SPIN + ZOOM
+Dialogue: 1,0:00:25.00,0:00:30.00,Header,,0,0,0,,ASS TEST 06/10 - Karaoke sweep
+Dialogue: 0,0:00:25.00,0:00:30.00,Effect,,0,0,0,,{\pos(640,360)\1c&H00FFFF&\2c&HFFFFFF&}{\kf100}ONE {\kf100}TWO {\kf100}THREE {\kf100}FOUR {\kf100}FIVE
+Dialogue: 1,0:00:30.00,0:00:35.00,Header,,0,0,0,,ASS TEST 07/10 - Vector drawing
+Dialogue: 0,0:00:30.00,0:00:35.00,Effect,,0,0,0,,{\an7\pos(540,210)\p1\c&H00FFFF&\bord4\shad0}m 100 0 l 130 65 200 75 150 125 165 200 100 160 35 200 50 125 0 75 70 65 100 0{\p0}
+Dialogue: 0,0:00:30.00,0:00:35.00,Default,,0,0,0,,A yellow vector star should appear above.
+Dialogue: 1,0:00:35.00,0:00:40.00,Header,,0,0,0,,ASS TEST 08/10 - Layers and clipping
+Dialogue: 0,0:00:35.00,0:00:40.00,Effect,,0,0,0,,{\pos(640,360)\bord16\c&HFF0000&\3c&HFF0000&}LAYER TEST
+Dialogue: 1,0:00:35.00,0:00:40.00,Effect,,0,0,0,,{\pos(640,360)\bord0\shad0\c&H0000FF&\clip(0,0,640,720)}LAYER TEST
+Dialogue: 1,0:00:40.00,0:00:45.00,Header,,0,0,0,,ASS TEST 09/10 - Animated color and blur
+Dialogue: 0,0:00:40.00,0:00:45.00,Effect,,0,0,0,,{\pos(640,360)\c&H0000FF&\blur0\t(0,4000,\c&H00FF00&\blur4)}COLOR + BLUR
+Dialogue: 1,0:00:45.00,0:00:50.00,Header,,0,0,0,,ASS TEST 10/10 - Chinese and multi-line
+Dialogue: 0,0:00:45.00,0:00:50.00,Chinese,,0,0,0,,{\an5\pos(640,330)\c&H00FFFF&}繁體中文：風洞流場總溫\N{\c&HFFFFFF&}简体中文：风洞流场总温
+Dialogue: 0,0:00:45.00,0:00:50.00,Default,,0,0,0,,PASS if all preceding effects were visible.
