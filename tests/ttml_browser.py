@@ -9,8 +9,9 @@ with sync_playwright() as pw:
  def check(v,label):assert v,label;print('PASS',label,flush=True)
  expected=[{'start':3.5,'end':5.5,'text':'Hello world & friends\nsecond line'},{'start':6,'end':8,'text':'Later'}]
  check(p.evaluate('s=>auditTtml.parse(s)',text)==expected,'actual XML parser nested parallel times, clipping, entities and line breaks')
- for bad in [text.replace('<span>','<span begin="1s">'),text.replace('<div begin','<div timeContainer="seq" begin'),text.replace('ttp:frameRate="25"','ttp:timeBase="smpte"'),text.replace('</p>','</x>',1),'<!DOCTYPE tt [<!ENTITY x SYSTEM "https://example.invalid/a">]>'+text,text.replace('<span>','<image>').replace('</span>','</image>')]:
+ for bad in [text.replace('<span>','<span begin="1s">'),text.replace('<div begin','<div timeContainer="seq" begin'),text.replace('ttp:frameRate="25"','ttp:timeBase="smpte"'),text.replace('</p>','</x>',1),'<!DOCTYPE tt [<!ENTITY x SYSTEM "https://example.invalid/a">]>'+text,text.replace('<span>','<image>').replace('</span>','</image>'),text.replace('<div begin','<div backgroundImage="image.png" begin')]:
   check(p.evaluate('s=>{try{auditTtml.parse(s);return false}catch{return true}}',bad),'reject unsupported or unsafe TTML variant')
+ check(p.evaluate('s=>auditTtml.parse(s)[0].text',text.replace(' Hello <span>world &amp; friends</span>',' Hello&nbsp; <span> world   &amp; friends </span>'.replace('&nbsp;','&#160;')))=='Hello\u00a0 world & friends\nsecond line','TTML whitespace collapses only XML whitespace and retains nonbreaking space')
  h.locator('.trigger').click();h.locator('.parent[data-kind=external]').hover()
  with p.expect_file_chooser() as fc:h.get_by_role('button',name='从本地导入…',exact=True).click()
  fc.value.set_files({'name':'sample.ttml','mimeType':'application/xml','buffer':text.encode()});p.wait_for_function('auditTtml.root().selection?.startsWith("local:")')

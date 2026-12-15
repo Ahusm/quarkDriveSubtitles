@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         夸克网盘网页字幕增强
 // @namespace    local.quark.drive.subtitles
-// @version      0.4.3
+// @version      0.5.0-beta.1
 // @description  原播放器内嵌 tx3g 字幕、外挂字幕、网盘字幕选择、同目录匹配、双字幕、高级样式、SRT 导出、ASS 原始特效及轨道缓存状态
 // @match        https://pan.quark.cn/*
 // @grant        GM_xmlhttpRequest
@@ -530,6 +530,13 @@
         if(!diskKnown)return c.available?`至少 ${c.percent}%`:'缓存未知';
         return c.available?`缓存 ${c.percent}%`:'未缓存';
     }
+    // Module: parsers/webvtt.mjs
+    // Shared visible-text normalization for embedded and external WebVTT.
+    // Native styling applies; WebVTT CSS and regions are not retained.
+    function plainWebVtt(text){
+        const entities={amp:'&',lt:'<',gt:'>',nbsp:'\u00a0',lrm:'\u200e',rlm:'\u200f'};
+        return text.replace(/<\/?(?:b|i|u|c|v|ruby|rt|lang)(?=[.\s>])[^>]*>|<(?:\d+:)?\d{2}:\d{2}\.\d{3}>/gi,'').replace(/&(amp|lt|gt|nbsp|lrm|rlm);/g,(_,key)=>entities[key]).replace(/\r\n?/g,'\n');
+    }
     // Module: parsers/mp4.mjs
     // ---- 03. MP4 container and subtitle index ----
     const cc = (v, p) => String.fromCharCode(...new Uint8Array(v.buffer, v.byteOffset + p, 4));
@@ -693,8 +700,9 @@
         const ed = edits(v, t, movieScale);
         assert(all.length*Math.max(1,ed.length)<=20000000,'字幕 edit list 复杂度超限');
         for (const s of all) {
-            if (s.size <= 2 || s.dur === 0)
-                continue;
+            if (s.dur === 0) continue;
+            if (t.codec === 'wvtt') assert(s.size >= 8, 'WebVTT 样本长度异常');
+            else if (s.size <= 2) continue;
             const a = s.pts / t.scale, b = (s.pts + s.dur) / t.scale;
             for (const e of ed) {
                 const lo = Math.max(a, e.from), hi = Math.min(b, e.from + e.duration);
@@ -730,26 +738,20 @@
         }
         return groups;
     }
-    // MP4 WebVTT samples hold simultaneous cues. Preserve their visible text
-    // and container timing; native style controls apply, not WebVTT CSS/regions.
-    function plainWebVtt(text){
-        const entities={amp:'&',lt:'<',gt:'>',nbsp:'\u00a0',lrm:'\u200e',rlm:'\u200f'};
-        return text.replace(/<\/?(?:b|i|u|c|v|ruby|rt|lang)(?=[.\s>])[^>]*>|<(?:\d+:)?\d{2}:\d{2}\.\d{3}>/gi,'').replace(/&(amp|lt|gt|nbsp|lrm|rlm);/g,(_,key)=>entities[key]).replace(/\r\n?/g,'\n');
-    }
     function decodeWvtt(a){
         assert(a.length>=8&&a.length<=65536,'WebVTT 样本长度异常');
         const v=new DataView(a.buffer,a.byteOffset,a.byteLength),decoder=new TextDecoder('utf-8',{fatal:true}),out=[];
         const strictBoxes=(start,end)=>{const list=boxes(v,start,end);assert((list.at(-1)?.end??start)===end,'WebVTT Box 不完整');return list;};
-        let gap=false;
+        let gap=false,cueCount=0;
         for(const box of strictBoxes(0,v.byteLength)){
-            if(box.type==='vtte'){assert(box.data===box.end,'WebVTT 空样本异常');gap=true;continue;}
+            if(box.type==='vtte'){assert(!gap&&box.data===box.end,'WebVTT 空样本异常');gap=true;continue;}
             if(box.type==='vtta')continue;
-            assert(box.type==='vttc','WebVTT 样本包含未知 Box');
+            assert(box.type==='vttc','WebVTT 样本包含未知 Box');cueCount++;
             const payload=strictBoxes(box.data,box.end).filter(x=>x.type==='payl');assert(payload.length===1,'WebVTT 缺少或重复文本 Box');
             const b=payload[0],text=plainWebVtt(decoder.decode(a.subarray(b.data,b.end)));
             if(text.trim())out.push(text);
         }
-        assert(!gap||!out.length,'WebVTT 空样本和文本冲突');
+        assert(gap ? !cueCount : cueCount>0,'WebVTT 空样本和文本冲突或缺少字幕 Box');
         return out.join('\n');
     }
     function decode(a,codec='tx3g') {
@@ -1111,14 +1113,15 @@ function parseTtml(text){
     const tick=positive(param('tickRate'),param('frameRate')?frame*sub:1),clock={frame,nominal,sub,tick};
     const out=[];let visited=0;
     const check=(depth)=>assert(++visited<=200000&&depth<=64,'TTML 文档结构超限');
-    const interval=(el,start,end)=>{assert(!el.hasAttribute('timeContainer')||el.getAttribute('timeContainer')==='par','不支持 TTML 顺序时间容器');const attr=(n,d)=>el.hasAttribute(n)?ttmlTime(el.getAttribute(n),clock):d;const at=start+attr('begin',0);return [at,Math.min(end,start+attr('end',Infinity),at+attr('dur',Infinity))];};
+    const interval=(el,start,end)=>{assert(!Array.from(el.attributes).some(a=>a.localName==='backgroundImage'),'不支持 TTML 图像字幕');assert(!el.hasAttribute('timeContainer')||el.getAttribute('timeContainer')==='par','不支持 TTML 顺序时间容器');const attr=(n,d)=>el.hasAttribute(n)?ttmlTime(el.getAttribute(n),clock):d;const at=start+attr('begin',0);return [at,Math.min(end,start+attr('end',Infinity),at+attr('dur',Infinity))];};
     const xmlSpace=(el,inherit)=>el.getAttributeNS(XML_NS,'space')==='preserve'?true:el.getAttributeNS(XML_NS,'space')==='default'?false:inherit;
     const paragraph=(el,preserve,depth)=>{
         const parts=[];let space=false,hasText=false;
         const push=value=>{if(value){parts.push(value);hasText=!value.endsWith('\n');}};
         const walk=(node,p,level)=>{check(level);
             if(node.nodeType===3||node.nodeType===4){const value=node.nodeValue||'';if(p){if(space&&hasText&&!/^\s/.test(value))push(' ');space=false;push(value);return;}
-                for(const m of value.matchAll(/\s+|\S+/g)){if(/^\s/.test(m[0]))space=hasText;else{if(space)push(' ');space=false;push(m[0]);}}return;}
+                const normalized=value.replace(/[ \t\r\n]+/g,' '),body=normalized.replace(/^ +| +$/g,'');
+                if(body){if(hasText&&(space||normalized.startsWith(' ')))push(' ');push(body);space=normalized.endsWith(' ');}else if(normalized)space=hasText;return;}
             if(node.nodeType!==1)return;
             assert(node.namespaceURI===ns&&['span','br'].includes(node.localName),'不支持 TTML 非文本段落内容');
             assert(!['begin','end','dur','timeContainer'].some(a=>node.hasAttribute(a)),'不支持 TTML 段落内独立计时');
@@ -1153,7 +1156,7 @@ function parseTtml(text){
             return new TextDecoder('gb18030', { fatal: true }).decode(a);
         }
     }
-    function timestamp(s) { const m = s.trim().match(/^(?:(\d+):)?(\d{1,2}):(\d{2})(?:[.,](\d{1,3}))?$/); assert(m && +m[2] < 60 && +m[3] < 60, '时间格式无效'); return (+m[1] || 0) * 3600 + (+m[2]) * 60 + (+m[3]) + Number('0.' + (m[4] || '0')); }
+    function timestamp(s) { const m = s.trim().match(/^(?:(\d+):)?(\d{1,2}):(\d{2})(?:[.,](\d{1,3}))?$/); assert(m && +m[2] < 60 && +m[3] < 60, '时间格式无效'); const t=(+m[1] || 0) * 3600 + (+m[2]) * 60 + (+m[3]) + Number('0.' + (m[4] || '0')); assert(Number.isFinite(t)&&t<=1e8,'字幕时间超出范围'); return t; }
     function plainAssDialogue(text) {
         let drawing=false, cursor=0, out='';
         for(const match of text.matchAll(/\{[^}]*\}/g)){
@@ -1168,6 +1171,7 @@ function parseTtml(text){
         if(/\.(ttml|dfxp)$/i.test(name))return parseTtml(text);
         text = text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
         const out = [];let validDrawing=false;
+        const addCue=(start,end,text)=>{assert(out.length<50000,'字幕数量超限');out.push({start,end,text});};
         if (/\.(ass|ssa)$/i.test(name)) {
             let events = false, cols = [];
             for (const line of text.split('\n')) {
@@ -1192,7 +1196,7 @@ function parseTtml(text){
                 const raw=get('text'),body=plainAssDialogue(raw);
                 if(end>start&&/\\p\s*[1-9]/.test(raw))validDrawing=true;
                 if (end > start && body.trim())
-                    out.push({ start, end, text: body });
+                    addCue(start,end,body);
             }
         }
         else {
@@ -1205,13 +1209,13 @@ function parseTtml(text){
                     continue;
                 const [a, b] = lines[i].split('-->');
                 let start,end;try{start=timestamp(a);end=timestamp(b.trim().split(/\s+/)[0]);}catch{continue;}
-                const body = lines.slice(i + 1).join('\n').replace(/\n+$/, '').replace(/<\/?(?:i|b|u|font|c|v|ruby|rt|lang)(?:[ .][^>]*)?>/gi, '');
+                const raw=lines.slice(i+1).join('\n').replace(/\n+$/, '');
+                const body=/\.vtt$/i.test(name)?plainWebVtt(raw):raw.replace(/<\/?(?:i|b|u|font|c|v|ruby|rt|lang)(?:[ .][^>]*)?>/gi, '');
                 if (end > start && body.trim())
-                    out.push({ start, end, text: body });
+                    addCue(start,end,body);
             }
         }
         assert(out.length||validDrawing, '未识别到有效字幕');
-        assert(out.length <= 50000, '字幕数量超限');
         return out.sort((a, b) => a.start - b.start);
     }
     // Module: services/quark.mjs
@@ -2520,6 +2524,7 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
     function clearUnusedImported(s){return clearUnusedExternal(s.local,s.cloud,pinnedExternal(s));}
     async function external(s, name, bytes, key, job = null, manual = true) {
         if(!active(s)||(job&&job!==s.cloudLoad))return;
+        if(!job&&manual)s.cloudLoad?.abort();
         assert(bytes.length<=MAX_SUB,'字幕文件超过 8 MiB');
         assert(otherSlot(s)?.selection!==key,'主副字幕不能选择同一轨道');
         // Parse and plan retention before replacing any currently visible track.
@@ -2676,8 +2681,8 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
     } if (auto && (!viewState.prefs.autoMatch || s.autoCancelled))
         return; let job, token, intent, epoch = choiceState.choiceEpoch; try {
         const key = 'cloud:' + f.fid;
-        if (otherSlot(s)?.selection === key) { status(s, "主副字幕不能选择同一轨道"); return; }
         s.cloudLoad?.abort();
+        if (otherSlot(s)?.selection === key) { status(s, "主副字幕不能选择同一轨道"); return; }
         intent = ++s.intent;
         job = new AbortController();
         s.cloudLoad = job;
@@ -3429,8 +3434,8 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
         input.onchange = () => change(Number(input.value) || 0);
         shift.append(minus, input, plus);
         row('偏移时间（秒）', shift);
-        row('外挂编码', select(['auto', 'utf-8', 'gb18030', 'utf-16le', 'utf-16be', 'big5'].map(x => [x, x === 'auto' ? '自动检测' : x]), s.encoding, v => { s.encoding = v; const f = s.local.get(s.selection) || s.cloud.get(s.selection); if (f)
-            void external(s, f.name, f.bytes, s.selection, null, false).catch(e => status(s, e.message)); }));
+        row('外挂编码', select(['auto', 'utf-8', 'gb18030', 'utf-16le', 'utf-16be', 'big5'].map(x => [x, x === 'auto' ? '自动检测' : x]), s.encoding, v => { const previous=s.encoding;s.encoding=v; const f = s.local.get(s.selection) || s.cloud.get(s.selection); if (f)
+            void external(s, f.name, f.bytes, s.selection, null, false).catch(e => {if(active(s)&&s.encoding===v){s.encoding=previous;status(s,e.message);render();}}); }));
         row('ASS 原始特效',toggleControl('ASS 原始特效',viewState.prefs.assEffects,'主副字幕均支持原始特效与繁简转换；同步模式按上下区域等比缩放，关闭同步保留原始位置。首次开启后加载引擎与 CJK 字体，后续优先使用持久化缓存。',next=>{viewState.prefs.assEffects=next;const root=rootSession(s);root.assFailure=null;root.secondary.assFailure=null;applyStyle(s);render();}));
         if(viewState.prefs.assEffects){
             const fontInput=node('input');fontInput.type='file';fontInput.accept='.ttf,.otf';fontInput.multiple=true;fontInput.hidden=true;

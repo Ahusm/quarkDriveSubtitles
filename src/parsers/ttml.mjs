@@ -27,14 +27,15 @@ function parseTtml(text){
     const tick=positive(param('tickRate'),param('frameRate')?frame*sub:1),clock={frame,nominal,sub,tick};
     const out=[];let visited=0;
     const check=(depth)=>assert(++visited<=200000&&depth<=64,'TTML 文档结构超限');
-    const interval=(el,start,end)=>{assert(!el.hasAttribute('timeContainer')||el.getAttribute('timeContainer')==='par','不支持 TTML 顺序时间容器');const attr=(n,d)=>el.hasAttribute(n)?ttmlTime(el.getAttribute(n),clock):d;const at=start+attr('begin',0);return [at,Math.min(end,start+attr('end',Infinity),at+attr('dur',Infinity))];};
+    const interval=(el,start,end)=>{assert(!Array.from(el.attributes).some(a=>a.localName==='backgroundImage'),'不支持 TTML 图像字幕');assert(!el.hasAttribute('timeContainer')||el.getAttribute('timeContainer')==='par','不支持 TTML 顺序时间容器');const attr=(n,d)=>el.hasAttribute(n)?ttmlTime(el.getAttribute(n),clock):d;const at=start+attr('begin',0);return [at,Math.min(end,start+attr('end',Infinity),at+attr('dur',Infinity))];};
     const xmlSpace=(el,inherit)=>el.getAttributeNS(XML_NS,'space')==='preserve'?true:el.getAttributeNS(XML_NS,'space')==='default'?false:inherit;
     const paragraph=(el,preserve,depth)=>{
         const parts=[];let space=false,hasText=false;
         const push=value=>{if(value){parts.push(value);hasText=!value.endsWith('\n');}};
         const walk=(node,p,level)=>{check(level);
             if(node.nodeType===3||node.nodeType===4){const value=node.nodeValue||'';if(p){if(space&&hasText&&!/^\s/.test(value))push(' ');space=false;push(value);return;}
-                for(const m of value.matchAll(/\s+|\S+/g)){if(/^\s/.test(m[0]))space=hasText;else{if(space)push(' ');space=false;push(m[0]);}}return;}
+                const normalized=value.replace(/[ \t\r\n]+/g,' '),body=normalized.replace(/^ +| +$/g,'');
+                if(body){if(hasText&&(space||normalized.startsWith(' ')))push(' ');push(body);space=normalized.endsWith(' ');}else if(normalized)space=hasText;return;}
             if(node.nodeType!==1)return;
             assert(node.namespaceURI===ns&&['span','br'].includes(node.localName),'不支持 TTML 非文本段落内容');
             assert(!['begin','end','dur','timeContainer'].some(a=>node.hasAttribute(a)),'不支持 TTML 段落内独立计时');

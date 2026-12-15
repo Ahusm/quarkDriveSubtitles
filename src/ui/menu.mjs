@@ -270,8 +270,8 @@ import { showProgress } from './progress.mjs';
         input.onchange = () => change(Number(input.value) || 0);
         shift.append(minus, input, plus);
         row('偏移时间（秒）', shift);
-        row('外挂编码', select(['auto', 'utf-8', 'gb18030', 'utf-16le', 'utf-16be', 'big5'].map(x => [x, x === 'auto' ? '自动检测' : x]), s.encoding, v => { s.encoding = v; const f = s.local.get(s.selection) || s.cloud.get(s.selection); if (f)
-            void external(s, f.name, f.bytes, s.selection, null, false).catch(e => status(s, e.message)); }));
+        row('外挂编码', select(['auto', 'utf-8', 'gb18030', 'utf-16le', 'utf-16be', 'big5'].map(x => [x, x === 'auto' ? '自动检测' : x]), s.encoding, v => { const previous=s.encoding;s.encoding=v; const f = s.local.get(s.selection) || s.cloud.get(s.selection); if (f)
+            void external(s, f.name, f.bytes, s.selection, null, false).catch(e => {if(active(s)&&s.encoding===v){s.encoding=previous;status(s,e.message);render();}}); }));
         row('ASS 原始特效',toggleControl('ASS 原始特效',viewState.prefs.assEffects,'主副字幕均支持原始特效与繁简转换；同步模式按上下区域等比缩放，关闭同步保留原始位置。首次开启后加载引擎与 CJK 字体，后续优先使用持久化缓存。',next=>{viewState.prefs.assEffects=next;const root=rootSession(s);root.assFailure=null;root.secondary.assFailure=null;applyStyle(s);render();}));
         if(viewState.prefs.assEffects){
             const fontInput=node('input');fontInput.type='file';fontInput.accept='.ttf,.otf';fontInput.multiple=true;fontInput.hidden=true;

@@ -17,6 +17,7 @@ import { viewState } from '../ui/style.mjs';
     function clearUnusedImported(s){return clearUnusedExternal(s.local,s.cloud,pinnedExternal(s));}
     async function external(s, name, bytes, key, job = null, manual = true) {
         if(!active(s)||(job&&job!==s.cloudLoad))return;
+        if(!job&&manual)s.cloudLoad?.abort();
         assert(bytes.length<=MAX_SUB,'字幕文件超过 8 MiB');
         assert(otherSlot(s)?.selection!==key,'主副字幕不能选择同一轨道');
         // Parse and plan retention before replacing any currently visible track.
@@ -173,8 +174,8 @@ import { viewState } from '../ui/style.mjs';
     } if (auto && (!viewState.prefs.autoMatch || s.autoCancelled))
         return; let job, token, intent, epoch = choiceState.choiceEpoch; try {
         const key = 'cloud:' + f.fid;
-        if (otherSlot(s)?.selection === key) { status(s, "主副字幕不能选择同一轨道"); return; }
         s.cloudLoad?.abort();
+        if (otherSlot(s)?.selection === key) { status(s, "主副字幕不能选择同一轨道"); return; }
         intent = ++s.intent;
         job = new AbortController();
         s.cloudLoad = job;

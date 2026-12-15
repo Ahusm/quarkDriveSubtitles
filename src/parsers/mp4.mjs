@@ -1,3 +1,4 @@
+import { plainWebVtt } from './webvtt.mjs';
 import { embeddedCodecSupported } from '../core/identity.mjs';
 import { MAX_META, MiB, assert, log, readRange } from '../core/transport.mjs';
 import { pool } from '../core/scheduling.mjs';
@@ -166,8 +167,9 @@ import { registerTimeline } from '../core/timeline.mjs';
         const ed = edits(v, t, movieScale);
         assert(all.length*Math.max(1,ed.length)<=20000000,'字幕 edit list 复杂度超限');
         for (const s of all) {
-            if (s.size <= 2 || s.dur === 0)
-                continue;
+            if (s.dur === 0) continue;
+            if (t.codec === 'wvtt') assert(s.size >= 8, 'WebVTT 样本长度异常');
+            else if (s.size <= 2) continue;
             const a = s.pts / t.scale, b = (s.pts + s.dur) / t.scale;
             for (const e of ed) {
                 const lo = Math.max(a, e.from), hi = Math.min(b, e.from + e.duration);
@@ -203,26 +205,20 @@ import { registerTimeline } from '../core/timeline.mjs';
         }
         return groups;
     }
-    // MP4 WebVTT samples hold simultaneous cues. Preserve their visible text
-    // and container timing; native style controls apply, not WebVTT CSS/regions.
-    function plainWebVtt(text){
-        const entities={amp:'&',lt:'<',gt:'>',nbsp:'\u00a0',lrm:'\u200e',rlm:'\u200f'};
-        return text.replace(/<\/?(?:b|i|u|c|v|ruby|rt|lang)(?=[.\s>])[^>]*>|<(?:\d+:)?\d{2}:\d{2}\.\d{3}>/gi,'').replace(/&(amp|lt|gt|nbsp|lrm|rlm);/g,(_,key)=>entities[key]).replace(/\r\n?/g,'\n');
-    }
     function decodeWvtt(a){
         assert(a.length>=8&&a.length<=65536,'WebVTT 样本长度异常');
         const v=new DataView(a.buffer,a.byteOffset,a.byteLength),decoder=new TextDecoder('utf-8',{fatal:true}),out=[];
         const strictBoxes=(start,end)=>{const list=boxes(v,start,end);assert((list.at(-1)?.end??start)===end,'WebVTT Box 不完整');return list;};
-        let gap=false;
+        let gap=false,cueCount=0;
         for(const box of strictBoxes(0,v.byteLength)){
-            if(box.type==='vtte'){assert(box.data===box.end,'WebVTT 空样本异常');gap=true;continue;}
+            if(box.type==='vtte'){assert(!gap&&box.data===box.end,'WebVTT 空样本异常');gap=true;continue;}
             if(box.type==='vtta')continue;
-            assert(box.type==='vttc','WebVTT 样本包含未知 Box');
+            assert(box.type==='vttc','WebVTT 样本包含未知 Box');cueCount++;
             const payload=strictBoxes(box.data,box.end).filter(x=>x.type==='payl');assert(payload.length===1,'WebVTT 缺少或重复文本 Box');
             const b=payload[0],text=plainWebVtt(decoder.decode(a.subarray(b.data,b.end)));
             if(text.trim())out.push(text);
         }
-        assert(!gap||!out.length,'WebVTT 空样本和文本冲突');
+        assert(gap ? !cueCount : cueCount>0,'WebVTT 空样本和文本冲突或缺少字幕 Box');
         return out.join('\n');
     }
     function decode(a,codec='tx3g') {
@@ -392,4 +388,4 @@ import { registerTimeline } from '../core/timeline.mjs';
     }
     function indexTrack(meta, t) { assert(embeddedCodecSupported(t.codec) && t.scale > 0, '暂不支持该内嵌编码'); const list=select(meta.v, t, samples(meta.v, t), meta.movieScale, 0, Infinity).list.sort((a,b)=>a.start-b.start);if(t.codec!=='tx3g')for(const x of list)x.codec=t.codec;return registerTimeline(list); }
 
-export { plainWebVtt, ranges, decode, trackDescription, readMoov, parseMetadata, compactMoov, packMoov, unpackMoov, storeMoov, indexTrack };
+export { ranges, decode, trackDescription, readMoov, parseMetadata, compactMoov, packMoov, unpackMoov, storeMoov, indexTrack };

@@ -1,3 +1,4 @@
+import { plainWebVtt } from './webvtt.mjs';
 import { parseTtml } from './ttml.mjs';
 import { assert } from '../core/transport.mjs';
 import { assDrawingMode } from '../core/conversion.mjs';
@@ -17,7 +18,7 @@ import { assDrawingMode } from '../core/conversion.mjs';
             return new TextDecoder('gb18030', { fatal: true }).decode(a);
         }
     }
-    function timestamp(s) { const m = s.trim().match(/^(?:(\d+):)?(\d{1,2}):(\d{2})(?:[.,](\d{1,3}))?$/); assert(m && +m[2] < 60 && +m[3] < 60, '时间格式无效'); return (+m[1] || 0) * 3600 + (+m[2]) * 60 + (+m[3]) + Number('0.' + (m[4] || '0')); }
+    function timestamp(s) { const m = s.trim().match(/^(?:(\d+):)?(\d{1,2}):(\d{2})(?:[.,](\d{1,3}))?$/); assert(m && +m[2] < 60 && +m[3] < 60, '时间格式无效'); const t=(+m[1] || 0) * 3600 + (+m[2]) * 60 + (+m[3]) + Number('0.' + (m[4] || '0')); assert(Number.isFinite(t)&&t<=1e8,'字幕时间超出范围'); return t; }
     function plainAssDialogue(text) {
         let drawing=false, cursor=0, out='';
         for(const match of text.matchAll(/\{[^}]*\}/g)){
@@ -32,6 +33,7 @@ import { assDrawingMode } from '../core/conversion.mjs';
         if(/\.(ttml|dfxp)$/i.test(name))return parseTtml(text);
         text = text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
         const out = [];let validDrawing=false;
+        const addCue=(start,end,text)=>{assert(out.length<50000,'字幕数量超限');out.push({start,end,text});};
         if (/\.(ass|ssa)$/i.test(name)) {
             let events = false, cols = [];
             for (const line of text.split('\n')) {
@@ -56,7 +58,7 @@ import { assDrawingMode } from '../core/conversion.mjs';
                 const raw=get('text'),body=plainAssDialogue(raw);
                 if(end>start&&/\\p\s*[1-9]/.test(raw))validDrawing=true;
                 if (end > start && body.trim())
-                    out.push({ start, end, text: body });
+                    addCue(start,end,body);
             }
         }
         else {
@@ -69,13 +71,13 @@ import { assDrawingMode } from '../core/conversion.mjs';
                     continue;
                 const [a, b] = lines[i].split('-->');
                 let start,end;try{start=timestamp(a);end=timestamp(b.trim().split(/\s+/)[0]);}catch{continue;}
-                const body = lines.slice(i + 1).join('\n').replace(/\n+$/, '').replace(/<\/?(?:i|b|u|font|c|v|ruby|rt|lang)(?:[ .][^>]*)?>/gi, '');
+                const raw=lines.slice(i+1).join('\n').replace(/\n+$/, '');
+                const body=/\.vtt$/i.test(name)?plainWebVtt(raw):raw.replace(/<\/?(?:i|b|u|font|c|v|ruby|rt|lang)(?:[ .][^>]*)?>/gi, '');
                 if (end > start && body.trim())
-                    out.push({ start, end, text: body });
+                    addCue(start,end,body);
             }
         }
         assert(out.length||validDrawing, '未识别到有效字幕');
-        assert(out.length <= 50000, '字幕数量超限');
         return out.sort((a, b) => a.start - b.start);
     }
 

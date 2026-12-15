@@ -6,6 +6,7 @@
   "storage/subtitle-cache.mjs",
   "core/timeline.mjs",
   "core/cache-coverage.mjs",
+  "parsers/webvtt.mjs",
   "parsers/mp4.mjs",
   "services/extraction.mjs",
   "services/track-samples.mjs",
