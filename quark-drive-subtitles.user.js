@@ -1503,7 +1503,7 @@ function parseTtml(text){
         serif: ['衬线', '"Times New Roman", SimSun, serif'],
         mono: ['等宽', 'Consolas, monospace']
     });
-    const defaults = Object.freeze({ color: '#ffffff', x: 50, y: 100, size: 'normal', opacity: 50, conversion: 'original', autoMatch: true, secondaryX: 50, secondaryY: 8, secondarySync: false, secondaryGap: 1, font: 'default', bold: false, outlineWidth: 0, outlineColor: '#000000', shadow: 0, assEffects: false, assFontScale: 100, secondaryAssFontScale: null });
+    const defaults = Object.freeze({ color: '#ffffff', x: 50, y: 100, size: 'normal', opacity: 50, conversion: 'original', autoMatch: true, secondaryX: 50, secondaryY: 8, secondarySync: false, secondaryGap: 1, font: 'default', bold: false, outlineWidth: 0, outlineColor: '#000000', shadow: 0, assEffects: false, assFontScale: 100, secondaryAssFontScale: 100 });
     const clampPercent = v => Math.max(0, Math.min(100, v));
     const sizeFactors = Object.freeze({small:.75, normal:1, large:1.3, huge:1.6});
     const validColor = x => typeof x === 'string' && /^#[0-9a-f]{6}$/i.test(x);
@@ -1517,13 +1517,13 @@ function parseTtml(text){
         if (conversionModes.includes(x.conversion)) out.conversion=x.conversion;
         for (const key of ['autoMatch','secondarySync','bold','assEffects']) if (typeof x[key]==='boolean') out[key]=x[key];
         out.assFontScale=normalizeAssScale(x.assFontScale);
-        out.secondaryAssFontScale=Number.isFinite(x.secondaryAssFontScale)?normalizeAssScale(x.secondaryAssFontScale):null;
+        out.secondaryAssFontScale=Number.isFinite(x.secondaryAssFontScale)?normalizeAssScale(x.secondaryAssFontScale):out.assFontScale;
         if (Number.isFinite(x.secondaryGap)) out.secondaryGap=Math.max(0,Math.min(10,x.secondaryGap));
         if (typeof x.font==='string' && Object.hasOwn(FONT_OPTIONS,x.font)) out.font=x.font;
         if (Number.isFinite(x.outlineWidth)) out.outlineWidth=Math.round(Math.max(0,Math.min(4,x.outlineWidth))*2)/2;
         return out;
     }
-    function assScaleFor(style,secondary=false){return secondary&&Number.isFinite(style.secondaryAssFontScale)?normalizeAssScale(style.secondaryAssFontScale):normalizeAssScale(style.assFontScale);}
+    function assScaleFor(style,secondary=false){return normalizeAssScale(secondary?style.secondaryAssFontScale:style.assFontScale);}
     function readStyle(storage) {
         try { return normalizeStyle(JSON.parse(storage.getItem('qds-subtitle-style') || '{}')); }
         catch { return {...defaults}; }
@@ -2021,15 +2021,15 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
         const ready=slots.filter(x=>x.assRender?.ready),hasNative=slots.some(x=>x.track&&!x.assRender?.ready);
         const nativeDisabled=ready.length>0&&!hasNative;
         const linked=runtimeState.session.dualEnabled&&viewState.prefs.secondarySync&&runtimeState.session.track&&runtimeState.session.secondary.track;
-        const eligible=viewState.prefs.secondaryAssFontScale===null?slots.some(x=>assEligible(x)):assEligible(slot);
+        
         for(const row of runtimeState.host.shadowRoot.querySelectorAll('[data-ass-control]')){
             const kind=row.dataset.assControl;
-            const disabled=kind==='native'?nativeDisabled:kind==='position'?!!slot.assRender?.ready&&!linked:kind==='scale'?!eligible:false;
+            const disabled=kind==='native'?nativeDisabled:kind==='position'?!!slot.assRender?.ready&&!linked:kind.startsWith('scale-')?!slots.some(x=>!!x.owner===(kind==='scale-secondary')&&assEligible(x)):false;
             row.dataset.unavailable=String(disabled);
-            row.title=kind==='native'?(nativeDisabled?'ASS 原始特效使用文件自身的样式':ready.length?'仅影响普通文本字幕':''):kind==='position'&&disabled?'ASS 原始特效使用文件自身的位置':kind==='scale'?'调整'+(viewState.prefs.secondaryAssFontScale===null?'所有':'当前')+' ASS 特效字幕的原始字号比例，不改变普通字幕；松开滑块后生效':'';
+            row.title=kind==='native'?(nativeDisabled?'ASS 原始特效使用文件自身的样式':ready.length?'仅影响普通文本字幕':''):kind==='position'&&disabled?'ASS 原始特效使用文件自身的位置':kind.startsWith('scale-')?'独立调整此轨道的 ASS 字号，拖动时预览':'';
             if(row.matches('button,input,select'))row.disabled=disabled;
             for(const el of row.querySelectorAll('input,select,button'))el.disabled=disabled;
-            if(kind==='scale')row.hidden=!eligible;
+            if(kind.startsWith('scale-'))row.hidden=disabled;
         }
     }
     function updateAssStatus(){
@@ -2047,7 +2047,7 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
     }
     function disposeAss(s,restore=true){
         const a=s?.assRender;if(!a)return;
-        s.assRender=null;a.dead=true;clearTimeout(a.timeout);cancelAnimationFrame(a.frame);a.observer?.disconnect();for(const release of a.listeners||[])release();
+        s.assRender=null;a.dead=true;clearTimeout(a.timeout);clearTimeout(a.scaleTimer);cancelAnimationFrame(a.frame);a.observer?.disconnect();for(const release of a.listeners||[])release();
         try{a.engine?.dispose();}catch(e){log('ASS dispose',e.message);}
         a.layer?.remove();
         if(restore&&s.track===a.track&&active(s))a.track.mode='showing';
@@ -2132,10 +2132,30 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
     function reconcileAssSlot(s){
         if(!assEligible(s)){disposeAss(s);updateAssStatus();return;}
         const mode=viewState.prefs.conversion,scale=assScaleFor(viewState.prefs,!!s.owner);
+        const existing=s.assRender;
+        // Keep the ready worker and fonts alive while dragging. Coalesce input
+        // to at most one document update per 100 ms; read the latest preference.
+        if(existing?.ready&&existing.mode===mode&&typeof existing.engine.setTrack==='function'){
+            if(existing.scale!==scale&&!existing.scaleTimer)existing.scaleTimer=setTimeout(()=>{
+                existing.scaleTimer=0;
+                if(s.assRender!==existing||existing.dead||!assEligible(s)||viewState.prefs.conversion!==existing.mode)return;
+                const latest=assScaleFor(viewState.prefs,!!s.owner);
+                if(latest===existing.scale)return;
+                try{
+                    existing.engine.setTrack(scaleAssDocument(convertAssDocument(s.assText,mode),latest));
+                    existing.scale=s.assFontScale=latest;
+                    syncAssFrame(s,existing,true);updateAssStatus();
+                }catch(e){
+                    // A rejected track update can safely use the original init path.
+                    disposeAss(s);s.assFailure=null;reconcileAssSlot(s);
+                }
+            },100);
+            return;
+        }
         if(s.assConversionMode!==mode||s.assFontScale!==scale){disposeAss(s);s.assFailure=null;s.assConversionMode=mode;s.assFontScale=scale;}
         if(s.assFailure||s.assRender)return;
         const a={track:s.track,mode,scale,fontRevision:assFontRevision,dead:false,ready:false,frame:0,time:-1,size:''};s.assRender=a;
-        const valid=()=>s.assRender===a&&!a.dead&&s.track===a.track&&a.fontRevision===assFontRevision&&viewState.prefs.conversion===a.mode&&assScaleFor(viewState.prefs,!!s.owner)===a.scale&&assEligible(s);
+        const valid=()=>s.assRender===a&&!a.dead&&s.track===a.track&&a.fontRevision===assFontRevision&&viewState.prefs.conversion===a.mode&&(a.ready||assScaleFor(viewState.prefs,!!s.owner)===a.scale)&&assEligible(s);
         const failed=err=>{
             if(!valid())return;
             s.assFailure=(a.stage||assAssetStage)+'：'+String(err?.message||err?.type||err||'ASS 引擎初始化失败');disposeAss(s);log('ASS 原始特效回退：',s.assFailure);updateAssStatus();
@@ -3401,15 +3421,15 @@ function clearUnusedExternal(local,cloud,pinned){let count=0;for(const map of [l
             seg.append(b);
         }
         row('字幕大小', seg,'native');
-        if(s.owner&&viewState.prefs.assEffects){
-            row('副字幕独立 ASS 字号',toggleControl('副字幕独立 ASS 字号',viewState.prefs.secondaryAssFontScale!==null,'关闭时副字幕跟随主字幕 ASS 字号；独立于位置同步',next=>{viewState.prefs.secondaryAssFontScale=next?viewState.prefs.assFontScale:null;applyStyle(s);render();}));
+        // Each role has its own persisted scale; linked positioning never links fonts.
+        for(const slot of [rootSession(s),rootSession(s).secondary]){
+            const role=slot.owner?'副字幕':'主字幕',scaleKey=slot.owner?'secondaryAssFontScale':'assFontScale';
+            const control=node('div','shift position-control'),slider=node('input'),value=node('span','position-value',assScaleFor(viewState.prefs,!!slot.owner)+'%');
+            slider.type='range';slider.min=50;slider.max=200;slider.step=5;slider.value=viewState.prefs[scaleKey];slider.setAttribute('aria-label',role+' ASS 字号');
+            const update=save=>{viewState.prefs[scaleKey]=normalizeAssScale(+slider.value);value.textContent=viewState.prefs[scaleKey]+'%';if(save)applyStyle(slot);else reconcileAss(slot);};
+            slider.oninput=()=>update(false);slider.onchange=()=>update(true);
+            control.append(slider,value);row(role+' ASS 字号',control,slot.owner?'scale-secondary':'scale-primary');
         }
-        const scaleKey=s.owner&&viewState.prefs.secondaryAssFontScale!==null?'secondaryAssFontScale':'assFontScale';
-        const scaleControl=node('div','shift position-control'),scaleSlider=node('input'),scaleValue=node('span','position-value',assScaleFor(viewState.prefs,!!s.owner)+'%');
-        scaleSlider.type='range';scaleSlider.min=50;scaleSlider.max=200;scaleSlider.step=5;scaleSlider.value=viewState.prefs[scaleKey];scaleSlider.setAttribute('aria-label','ASS 字号缩放');
-        scaleSlider.oninput=()=>{scaleValue.textContent=scaleSlider.value+'%';};
-        scaleSlider.onchange=()=>{viewState.prefs[scaleKey]=normalizeAssScale(+scaleSlider.value);scaleValue.textContent=viewState.prefs[scaleKey]+'%';applyStyle(s);};
-        scaleControl.append(scaleSlider,scaleValue);row('ASS 字号缩放',scaleControl,'scale');
         const advanced = button('高级样式 ›', () => navigateSettings('advanced'));
         advanced.dataset.assControl='native';p.append(advanced);
         const opacity = node('div', 'shift'), slider = node('input'), pct = node('span', '', viewState.prefs.opacity + '%');

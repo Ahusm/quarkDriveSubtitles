@@ -176,15 +176,15 @@ import { convertAssDocument, scaleAssDocument } from '../core/conversion.mjs';
         const ready=slots.filter(x=>x.assRender?.ready),hasNative=slots.some(x=>x.track&&!x.assRender?.ready);
         const nativeDisabled=ready.length>0&&!hasNative;
         const linked=runtimeState.session.dualEnabled&&viewState.prefs.secondarySync&&runtimeState.session.track&&runtimeState.session.secondary.track;
-        const eligible=viewState.prefs.secondaryAssFontScale===null?slots.some(x=>assEligible(x)):assEligible(slot);
+        
         for(const row of runtimeState.host.shadowRoot.querySelectorAll('[data-ass-control]')){
             const kind=row.dataset.assControl;
-            const disabled=kind==='native'?nativeDisabled:kind==='position'?!!slot.assRender?.ready&&!linked:kind==='scale'?!eligible:false;
+            const disabled=kind==='native'?nativeDisabled:kind==='position'?!!slot.assRender?.ready&&!linked:kind.startsWith('scale-')?!slots.some(x=>!!x.owner===(kind==='scale-secondary')&&assEligible(x)):false;
             row.dataset.unavailable=String(disabled);
-            row.title=kind==='native'?(nativeDisabled?'ASS 原始特效使用文件自身的样式':ready.length?'仅影响普通文本字幕':''):kind==='position'&&disabled?'ASS 原始特效使用文件自身的位置':kind==='scale'?'调整'+(viewState.prefs.secondaryAssFontScale===null?'所有':'当前')+' ASS 特效字幕的原始字号比例，不改变普通字幕；松开滑块后生效':'';
+            row.title=kind==='native'?(nativeDisabled?'ASS 原始特效使用文件自身的样式':ready.length?'仅影响普通文本字幕':''):kind==='position'&&disabled?'ASS 原始特效使用文件自身的位置':kind.startsWith('scale-')?'独立调整此轨道的 ASS 字号，拖动时预览':'';
             if(row.matches('button,input,select'))row.disabled=disabled;
             for(const el of row.querySelectorAll('input,select,button'))el.disabled=disabled;
-            if(kind==='scale')row.hidden=!eligible;
+            if(kind.startsWith('scale-'))row.hidden=disabled;
         }
     }
     function updateAssStatus(){
@@ -202,7 +202,7 @@ import { convertAssDocument, scaleAssDocument } from '../core/conversion.mjs';
     }
     function disposeAss(s,restore=true){
         const a=s?.assRender;if(!a)return;
-        s.assRender=null;a.dead=true;clearTimeout(a.timeout);cancelAnimationFrame(a.frame);a.observer?.disconnect();for(const release of a.listeners||[])release();
+        s.assRender=null;a.dead=true;clearTimeout(a.timeout);clearTimeout(a.scaleTimer);cancelAnimationFrame(a.frame);a.observer?.disconnect();for(const release of a.listeners||[])release();
         try{a.engine?.dispose();}catch(e){log('ASS dispose',e.message);}
         a.layer?.remove();
         if(restore&&s.track===a.track&&active(s))a.track.mode='showing';
@@ -287,10 +287,30 @@ import { convertAssDocument, scaleAssDocument } from '../core/conversion.mjs';
     function reconcileAssSlot(s){
         if(!assEligible(s)){disposeAss(s);updateAssStatus();return;}
         const mode=viewState.prefs.conversion,scale=assScaleFor(viewState.prefs,!!s.owner);
+        const existing=s.assRender;
+        // Keep the ready worker and fonts alive while dragging. Coalesce input
+        // to at most one document update per 100 ms; read the latest preference.
+        if(existing?.ready&&existing.mode===mode&&typeof existing.engine.setTrack==='function'){
+            if(existing.scale!==scale&&!existing.scaleTimer)existing.scaleTimer=setTimeout(()=>{
+                existing.scaleTimer=0;
+                if(s.assRender!==existing||existing.dead||!assEligible(s)||viewState.prefs.conversion!==existing.mode)return;
+                const latest=assScaleFor(viewState.prefs,!!s.owner);
+                if(latest===existing.scale)return;
+                try{
+                    existing.engine.setTrack(scaleAssDocument(convertAssDocument(s.assText,mode),latest));
+                    existing.scale=s.assFontScale=latest;
+                    syncAssFrame(s,existing,true);updateAssStatus();
+                }catch(e){
+                    // A rejected track update can safely use the original init path.
+                    disposeAss(s);s.assFailure=null;reconcileAssSlot(s);
+                }
+            },100);
+            return;
+        }
         if(s.assConversionMode!==mode||s.assFontScale!==scale){disposeAss(s);s.assFailure=null;s.assConversionMode=mode;s.assFontScale=scale;}
         if(s.assFailure||s.assRender)return;
         const a={track:s.track,mode,scale,fontRevision:assFontRevision,dead:false,ready:false,frame:0,time:-1,size:''};s.assRender=a;
-        const valid=()=>s.assRender===a&&!a.dead&&s.track===a.track&&a.fontRevision===assFontRevision&&viewState.prefs.conversion===a.mode&&assScaleFor(viewState.prefs,!!s.owner)===a.scale&&assEligible(s);
+        const valid=()=>s.assRender===a&&!a.dead&&s.track===a.track&&a.fontRevision===assFontRevision&&viewState.prefs.conversion===a.mode&&(a.ready||assScaleFor(viewState.prefs,!!s.owner)===a.scale)&&assEligible(s);
         const failed=err=>{
             if(!valid())return;
             s.assFailure=(a.stage||assAssetStage)+'：'+String(err?.message||err?.type||err||'ASS 引擎初始化失败');disposeAss(s);log('ASS 原始特效回退：',s.assFailure);updateAssStatus();
