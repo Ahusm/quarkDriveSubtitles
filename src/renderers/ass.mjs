@@ -179,19 +179,19 @@ import { convertAssDocument, scaleAssDocument } from '../core/conversion.mjs';
         
         for(const row of runtimeState.host.shadowRoot.querySelectorAll('[data-ass-control]')){
             const kind=row.dataset.assControl;
-            const disabled=kind==='native'?nativeDisabled:kind==='position'?!!slot.assRender?.ready&&!linked:kind.startsWith('scale-')?!slots.some(x=>!!x.owner===(kind==='scale-secondary')&&assEligible(x)):false;
+            const disabled=kind==='native'?nativeDisabled:kind==='layout'?!!slot.assRender?.ready&&!linked&&!slot.owner:kind==='position'?!!slot.assRender?.ready&&!linked:kind.startsWith('scale-')?!slots.some(x=>!!x.owner===(kind==='scale-secondary')&&assEligible(x)):false;
             row.dataset.unavailable=String(disabled);
             row.title=kind==='native'?(nativeDisabled?'ASS 原始特效使用文件自身的样式':ready.length?'仅影响普通文本字幕':''):kind==='position'&&disabled?'ASS 原始特效使用文件自身的位置':kind.startsWith('scale-')?'独立调整此轨道的 ASS 字号，拖动时预览':'';
             if(row.matches('button,input,select'))row.disabled=disabled;
             for(const el of row.querySelectorAll('input,select,button'))el.disabled=disabled;
-            if(kind.startsWith('scale-'))row.hidden=disabled;
+            row.hidden=disabled;
         }
     }
     function updateAssStatus(){
         if(!runtimeState.host||!runtimeState.session)return;
         for(const e of runtimeState.host.shadowRoot.querySelectorAll('[data-ass-status]')){
             const slot=e.dataset.assStatus==='secondary'?runtimeState.session.secondary:e.dataset.assStatus==='primary'?runtimeState.session:selectedSlot(runtimeState.session);
-            const x=assState(slot);e.textContent=x.short;e.title=x.detail;
+            const x=assState(slot);e.hidden=!(slot?.assText&&slot.track);e.textContent=(runtimeState.session.dualEnabled?(slot?.owner?'副字幕：':'主字幕：'):'')+x.short+' · 查看诊断';e.title=x.detail;
         }
         updateAssSettingsAvailability();
     }

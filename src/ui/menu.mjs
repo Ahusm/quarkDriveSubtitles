@@ -60,9 +60,12 @@ import { showProgress } from './progress.mjs';
     .settings{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:50px;padding:7px 10px}
     .settings select,.settings input[type=number]{background:#1e1e1e;color:#fff;border:1px solid #555;border-radius:6px;padding:6px;max-width:150px}
     .settings input[type=range]{width:112px;accent-color:#0d53ff}
-    [data-ass-control][data-unavailable=true]{opacity:.45}
-    [data-ass-control][data-unavailable=true] :disabled{cursor:default}
-    .settings[hidden]{display:none}
+    [hidden]{display:none!important}
+    .group-label{padding:8px 10px 2px;font-size:12px;color:#a6a6a6}
+    .group-label:not(:first-child){margin-top:3px}
+    .cache-management .settings{min-height:38px}
+    .cache-management .cache-row[data-level=track]{padding-left:20px}
+    .cache-management .cache-row[data-level=asset]{border-top:1px solid #ffffff16;font-weight:600}
     .position-value{min-width:40px;text-align:right;font-variant-numeric:tabular-nums;color:#aaa}
     .settings input[type=color]{width:34px;height:28px;background:none;border:0}
     .seg{display:flex;background:#222;border-radius:7px;padding:2px}
@@ -200,18 +203,41 @@ import { showProgress } from './progress.mjs';
         reset.onclick = () => { const root=rootSession(s); viewState.prefs = { ...defaults }; for(const slot of [root,root.secondary]) { const changed=slot.offset!==0;slot.offset=0;if(changed)refreshCues(slot);else updateConversion(slot); } applyStyle(root); render(); };
         header.append(back, reset);
         p.append(header);
+        const group=(label,kind)=>{const h=node('div','group-label',label);if(kind)h.dataset.assControl=kind;p.append(h);};
         const row = (label, control, kind) => { const r = node('div', 'settings'); if(kind)r.dataset.assControl=kind; r.append(node('span', '', label), control); p.append(r); };
         const select = (opts, value, change) => { const x = node('select'); for (const [val, label] of opts) {
             const o = node('option', '', label);
             o.value = val;
             x.append(o);
-        } x.value = value; x.onchange = () => change(x.value); return x; };
+        } x.setAttribute('aria-label','外挂编码');x.value = value; x.onchange = () => change(x.value); return x; };
+        group('普通字幕样式（主副共用）','native');
+        const seg = node('div', 'seg');
+        for (const [v, n] of [['small', '小'], ['normal', '标准'], ['large', '大'], ['huge', '极大']]) {
+            const b = node('button', '', n);
+            b.setAttribute('aria-pressed', String(viewState.prefs.size === v));
+            b.onclick = () => { viewState.prefs.size = v; applyStyle(s); for (const x of seg.children)
+                x.setAttribute('aria-pressed', String(x === b)); };
+            seg.append(b);
+        }
+        row('字幕大小', seg,'native');
         const color = node('input');
         color.type = 'color';
         color.value = viewState.prefs.color;
         color.setAttribute('aria-label', '字幕颜色');
         color.oninput = () => { viewState.prefs.color = color.value; applyStyle(s); };
         row('字幕颜色', color,'native');
+        const opacity = node('div', 'shift'), slider = node('input'), pct = node('span', '', viewState.prefs.opacity + '%');
+        slider.type = 'range';
+        slider.min = 0;
+        slider.max = 100;
+        slider.value = viewState.prefs.opacity;
+        slider.setAttribute('aria-label', '背景透明度');
+        slider.oninput = () => { viewState.prefs.opacity = +slider.value; pct.textContent = viewState.prefs.opacity + '%'; applyStyle(s); };
+        opacity.append(slider, pct);
+        row('背景透明度', opacity,'native');
+        const advanced = button('高级样式 ›', () => navigateSettings('advanced'));
+        advanced.dataset.assControl='native';p.append(advanced);
+        group('位置与布局','layout');
         const positionSlider = (key, label) => { const control = node('div', 'shift position-control'), slider = node('input'), pct = node('span', 'position-value', viewState.prefs[key] + '%'); slider.type = 'range'; slider.min = 0; slider.max = 100; slider.step = 1; slider.value = viewState.prefs[key]; slider.setAttribute('aria-label', label); slider.oninput = () => { viewState.prefs[key] = clampPercent(+slider.value); pct.textContent = viewState.prefs[key] + '%'; applyStyle(s); }; control.append(slider, pct); row(label, control,'position'); };
         if (s.owner) {
             row('同步主字幕设置', toggleControl('同步主字幕设置', viewState.prefs.secondarySync, '副字幕跟随主字幕位置；ASS 原始特效采用上下分区，时间偏移仍独立', next => {
@@ -228,35 +254,7 @@ import { showProgress } from './progress.mjs';
             positionSlider(s.owner ? 'secondaryX' : 'x', s.owner ? '副字幕水平位置' : '水平位置');
             positionSlider(s.owner ? 'secondaryY' : 'y', s.owner ? '副字幕垂直位置' : '垂直位置');
         }
-        const seg = node('div', 'seg');
-        for (const [v, n] of [['small', '小'], ['normal', '标准'], ['large', '大'], ['huge', '极大']]) {
-            const b = node('button', '', n);
-            b.setAttribute('aria-pressed', String(viewState.prefs.size === v));
-            b.onclick = () => { viewState.prefs.size = v; applyStyle(s); for (const x of seg.children)
-                x.setAttribute('aria-pressed', String(x === b)); };
-            seg.append(b);
-        }
-        row('字幕大小', seg,'native');
-        // Each role has its own persisted scale; linked positioning never links fonts.
-        for(const slot of [rootSession(s),rootSession(s).secondary]){
-            const role=slot.owner?'副字幕':'主字幕',scaleKey=slot.owner?'secondaryAssFontScale':'assFontScale';
-            const control=node('div','shift position-control'),slider=node('input'),value=node('span','position-value',assScaleFor(viewState.prefs,!!slot.owner)+'%');
-            slider.type='range';slider.min=50;slider.max=200;slider.step=5;slider.value=viewState.prefs[scaleKey];slider.setAttribute('aria-label',role+' ASS 字号');
-            const update=save=>{viewState.prefs[scaleKey]=normalizeAssScale(+slider.value);value.textContent=viewState.prefs[scaleKey]+'%';if(save)applyStyle(slot);else reconcileAss(slot);};
-            slider.oninput=()=>update(false);slider.onchange=()=>update(true);
-            control.append(slider,value);row(role+' ASS 字号',control,slot.owner?'scale-secondary':'scale-primary');
-        }
-        const advanced = button('高级样式 ›', () => navigateSettings('advanced'));
-        advanced.dataset.assControl='native';p.append(advanced);
-        const opacity = node('div', 'shift'), slider = node('input'), pct = node('span', '', viewState.prefs.opacity + '%');
-        slider.type = 'range';
-        slider.min = 0;
-        slider.max = 100;
-        slider.value = viewState.prefs.opacity;
-        slider.setAttribute('aria-label', '背景透明度');
-        slider.oninput = () => { viewState.prefs.opacity = +slider.value; pct.textContent = viewState.prefs.opacity + '%'; applyStyle(s); };
-        opacity.append(slider, pct);
-        row('背景透明度', opacity,'native');
+        group(s.owner?'副字幕校准':'主字幕校准');
         const shift = node('div', 'shift'), minus = node('button', '', '−'), plus = node('button', '', '+'), input = node('input');
         input.type = 'number';
         input.step = '.1';
@@ -270,17 +268,30 @@ import { showProgress } from './progress.mjs';
         input.onchange = () => change(Number(input.value) || 0);
         shift.append(minus, input, plus);
         row('偏移时间（秒）', shift);
-        row('外挂编码', select(['auto', 'utf-8', 'gb18030', 'utf-16le', 'utf-16be', 'big5'].map(x => [x, x === 'auto' ? '自动检测' : x]), s.encoding, v => { const previous=s.encoding;s.encoding=v; const f = s.local.get(s.selection) || s.cloud.get(s.selection); if (f)
+        if(s.local.has(s.selection)||s.cloud.has(s.selection))row('外挂编码', select(['auto', 'utf-8', 'gb18030', 'utf-16le', 'utf-16be', 'big5'].map(x => [x, x === 'auto' ? '自动检测' : x]), s.encoding, v => { const previous=s.encoding;s.encoding=v; const f = s.local.get(s.selection) || s.cloud.get(s.selection); if (f)
             void external(s, f.name, f.bytes, s.selection, null, false).catch(e => {if(active(s)&&s.encoding===v){s.encoding=previous;status(s,e.message);render();}}); }));
+        const root=rootSession(s),assSlots=(root.dualEnabled?[root,root.secondary]:[root]).filter(slot=>slot.assText&&slot.track);
+        if(assSlots.length){
+        group('ASS 原始特效');
         row('ASS 原始特效',toggleControl('ASS 原始特效',viewState.prefs.assEffects,'主副字幕均支持原始特效与繁简转换；同步模式按上下区域等比缩放，关闭同步保留原始位置。首次开启后加载引擎与 CJK 字体，后续优先使用持久化缓存。',next=>{viewState.prefs.assEffects=next;const root=rootSession(s);root.assFailure=null;root.secondary.assFailure=null;applyStyle(s);render();}));
         if(viewState.prefs.assEffects){
+        // Each role has its own persisted scale; linked positioning never links fonts.
+        for(const slot of [rootSession(s),rootSession(s).secondary]){
+            const role=slot.owner?'副字幕':'主字幕',scaleKey=slot.owner?'secondaryAssFontScale':'assFontScale';
+            const control=node('div','shift position-control'),slider=node('input'),value=node('span','position-value',assScaleFor(viewState.prefs,!!slot.owner)+'%');
+            slider.type='range';slider.min=50;slider.max=200;slider.step=5;slider.value=viewState.prefs[scaleKey];slider.setAttribute('aria-label',role+' ASS 字号');
+            const update=save=>{viewState.prefs[scaleKey]=normalizeAssScale(+slider.value);value.textContent=viewState.prefs[scaleKey]+'%';if(save)applyStyle(slot);else reconcileAss(slot);};
+            slider.oninput=()=>update(false);slider.onchange=()=>update(true);
+            control.append(slider,value);row(role+' ASS 字号',control,slot.owner?'scale-secondary':'scale-primary');
+        }
             const fontInput=node('input');fontInput.type='file';fontInput.accept='.ttf,.otf';fontInput.multiple=true;fontInput.hidden=true;
             const fontLabel=node('div','head',`本页本地字体：${localAssFontCount()} 个（不保存、不上传）`);fontLabel.setAttribute('role','status');
-            const choose=button('选择本地 ASS 字体…',()=>fontInput.click()),clear=button('清除本地 ASS 字体',()=>void changeFonts([]));clear.disabled=!localAssFontCount();
-            const changeFonts=async files=>{choose.disabled=clear.disabled=true;try{await replaceLocalAssFonts(files);fontLabel.textContent=`本页本地字体：${localAssFontCount()} 个（不保存、不上传）`;}catch(e){fontLabel.textContent='字体加载失败：'+e.message;}finally{choose.disabled=false;clear.disabled=!localAssFontCount();}};
+            const choose=button('选择本地 ASS 字体…',()=>fontInput.click()),clear=button('清除本地 ASS 字体',()=>void changeFonts([]));clear.hidden=!localAssFontCount();
+            const changeFonts=async files=>{choose.disabled=clear.disabled=true;try{await replaceLocalAssFonts(files);fontLabel.textContent=`本页本地字体：${localAssFontCount()} 个（不保存、不上传）`;}catch(e){fontLabel.textContent='字体加载失败：'+e.message;}finally{choose.disabled=false;clear.disabled=false;clear.hidden=!localAssFontCount();}};
             fontInput.onchange=()=>{const files=Array.from(fontInput.files||[]);fontInput.value='';if(files.length)void changeFonts(files);};
             p.append(fontInput,choose,clear,fontLabel);
-            const diagnostic=button('',showAssDiagnostic);diagnostic.dataset.assStatus='true';diagnostic.setAttribute('aria-label','ASS 特效诊断');p.append(diagnostic);}
+            for(const slot of assSlots){const diagnostic=button('',showAssDiagnostic);diagnostic.dataset.assStatus=slot===s?'true':slot.owner?'secondary':'primary';diagnostic.setAttribute('aria-label',`${slot.owner?'副':'主'}字幕 ASS 特效诊断`);p.append(diagnostic);}}}
+        else if(localAssFontCount()){p.append(button('清除本地 ASS 字体',()=>void replaceLocalAssFonts([]).then(render)));}
         p.append(node('div','sep'),button('存储与自动化 ›',()=>navigateSettings('storage')));
     }
     function renderStorage(s,p) {
@@ -292,35 +303,24 @@ import { showProgress } from './progress.mjs';
         forget.setAttribute('aria-label', '清除字幕选择记忆');
         forget.title = '清除视频字幕选择，不清除字幕缓存';
         forget.onclick = () => { if (!confirm('清除所有视频字幕选择记录？'))
-            return; choiceState.choices = { enabled: choiceState.choices.enabled, videos: {}, secondaryVideos: {} }; choiceState.choiceEpoch++; persistChoices(); };
+            return; choiceState.choices = { enabled: choiceState.choices.enabled, videos: {}, secondaryVideos: {} }; choiceState.choiceEpoch++; persistChoices();forget.hidden=true; };
         memory.append(memoryMode, forget);
+        forget.hidden=!Object.keys(choiceState.choices.videos).length&&!Object.keys(choiceState.choices.secondaryVideos).length;
         row('字幕记忆', memory);
         const autoMode = toggleControl('自动匹配外挂字幕', viewState.prefs.autoMatch, '打开视频时查找同目录字幕，仅唯一匹配时自动加载', next => { viewState.prefs.autoMatch = next; if (!next)
             cancelAuto(rootSession(s)); applyStyle(s); });
         row('自动匹配外挂字幕', autoMode);
-        const imported=importedExternalStats(s),clearImported=button(`清理未使用外挂字幕 · ${imported.count} 个 / ${formatCacheSize(imported.bytes)}`,()=>{if(confirm('清理当前会话未使用的本地及网盘字幕？本地文件需要重新导入，正在使用的主副字幕保留。')){clearUnusedImported(s);render();}});clearImported.disabled=!imported.count;p.append(clearImported);
-        appendCacheRow(p,{
-            label:'字幕缓存',read:diskStats,clear:diskClear,
-            prompt:'清空本地内嵌字幕缓存？当前已显示字幕不受影响。',
-            detail:x=>`已用 ${formatCacheSize(x.bytes)} / ${DISK_LIMIT / MiB} MiB · ${x.assets} 个媒体版本`,
-            unavailable:'本地字幕缓存不可用'
-        });
-        p.append(button('按视频及轨道管理缓存 ›',()=>{navigateSettings('cacheManage');const root=rootSession(s);if(!root.meta&&!root.metaPromise)void metadata(root).then(()=>{if(active(root)&&viewState.menuPage==='cacheManage')render();}).catch(()=>{});}));
-        appendCacheRow(p,{
-            label:'ASS 引擎缓存',read:assCacheStats,clear:assCacheClear,
-            prompt:'清空 ASS 引擎及字体缓存？当前渲染不受影响，下次刷新后重新下载。',
-            detail:x=>`${x.count}/4 个资源 · 90 天有效 · 与字幕缓存独立`,
-            unavailable:'引擎缓存不可用，将使用网络加载'
-        });
+        const imported=importedExternalStats(s),clearImported=button(`清理未使用外挂字幕 · ${imported.count} 个 / ${formatCacheSize(imported.bytes)}`,()=>{if(confirm('清理当前会话未使用的本地及网盘字幕？本地文件需要重新导入，正在使用的主副字幕保留。')){clearUnusedImported(s);render();}});if(imported.count)p.append(clearImported);
     }
     function renderCacheManage(root,p) {
-        const head=node('div','setting-head');head.append(button('‹ 缓存管理',()=>navigateSettings('storage')));p.append(head);
+        const head=node('div','setting-head');head.append(button('‹ 缓存管理',()=>navigateSettings('tools')));p.append(head);
+        p.append(node('div','group-label','按视频或轨道删除持久化缓存'),node('div','head','当前视频可按字幕名称删除；其他视频按媒体版本编号区分，打开对应视频即可确认。删除不会清除正在播放的字幕。'));
         const list=node('div','cache-management');p.append(list);
         const refresh=async()=>{
             const scopes=await diskScopes();if(!list.isConnected)return;
             list.replaceChildren();
-            if(!scopes){list.append(node('div','settings','本地缓存不可用'));return;}
-            if(!scopes.length){list.append(node('div','settings','暂无持久化字幕缓存'));return;}
+            if(!scopes){list.append(node('div','settings','本地缓存不可用'));fitPanel();return;}
+            if(!scopes.length){list.append(node('div','settings','暂无持久化字幕缓存'));fitPanel();return;}
             const remove=async(asset,id)=>{
                 if(!confirm('删除此范围的持久化缓存？已加载的字幕不受影响。'))return;
                 for(const b of list.querySelectorAll('button'))b.disabled=true;
@@ -330,28 +330,41 @@ import { showProgress } from './progress.mjs';
             scopes.sort((a,b)=>Number(b.asset===root.diskAsset)-Number(a.asset===root.diskAsset)||b.bytes-a.bytes);
             for(const e of scopes){
                 const current=e.asset===root.diskAsset;
-                const name=current?'当前视频':`媒体版本 ${e.asset.slice(0,12)}`;
-                const section=node('div','settings cache-row');section.title=e.asset;
-                const del=button(`${formatCacheSize(e.bytes)} · 删除`,()=>void remove(e.asset,null));del.setAttribute('aria-label','删除'+name+'全部缓存');del.dataset.cacheDeleteAsset=e.asset;section.append(node('span','',name),del);list.append(section);
+                const name=current?'当前视频'+(root.fileInfo?.file_name?' · '+root.fileInfo.file_name:''):`其他视频 · ${e.asset.slice(0,12)}`;
+                const section=node('div','settings cache-row');section.title=e.asset;section.dataset.level='asset';
+                const del=button(`${formatCacheSize(e.bytes)} · 删除视频`,()=>void remove(e.asset,null));del.setAttribute('aria-label','删除'+name+'全部缓存');del.dataset.cacheDeleteAsset=e.asset;section.append(node('span','',name),del);list.append(section);
                 for(const t of e.tracks){
                     const track=current&&root.meta?.tracks.find(x=>x.id===t.id);
-                    const row=node('div','settings cache-row'),label=node('span','',track?title(track):`轨道 ${t.id}`);if(embeddedCodecSupported(track?.codec))label.append(document.createElement('br'),trackCacheBadge(t.id));const delTrack=button(`${formatCacheSize(t.bytes)} · 删除`,()=>void remove(e.asset,t.id));delTrack.setAttribute('aria-label',`删除${name} ${track?title(track):'轨道 '+t.id}缓存`);delTrack.dataset.cacheDeleteTrack=String(t.id);delTrack.dataset.cacheAsset=e.asset;row.append(label,delTrack);
+                    const row=node('div','settings cache-row'),label=node('span','',track?title(track):`轨道 ${t.id}`);if(embeddedCodecSupported(track?.codec))label.append(document.createElement('br'),trackCacheBadge(t.id));row.dataset.level='track';const delTrack=button(`${formatCacheSize(t.bytes)} · 删除轨道`,()=>void remove(e.asset,t.id));delTrack.setAttribute('aria-label',`删除${name} ${track?title(track):'轨道 '+t.id}缓存`);delTrack.dataset.cacheDeleteTrack=String(t.id);delTrack.dataset.cacheAsset=e.asset;row.append(label,delTrack);
                     row.title=`${t.windows} 个已存储窗口（不代表完整覆盖率）`;list.append(row);
                 }
             }
             updateTrackCache(root,true);fitPanel();
         };void refresh();
+        p.append(node('div','sep'),node('div','group-label','全部缓存'));
+        appendCacheRow(p,{
+            label:'字幕缓存',read:diskStats,clear:async()=>{const ok=await diskClear();if(ok)await refresh();return ok;},
+            prompt:'清空本地内嵌字幕缓存？当前已显示字幕不受影响。',
+            detail:x=>`已用 ${formatCacheSize(x.bytes)} / ${DISK_LIMIT / MiB} MiB · ${x.assets} 个媒体版本`,
+            unavailable:'本地字幕缓存不可用'
+        });
+        appendCacheRow(p,{
+            label:'ASS 引擎缓存',read:assCacheStats,clear:assCacheClear,
+            prompt:'清空 ASS 引擎及字体缓存？当前渲染不受影响，下次刷新后重新下载。',
+            detail:x=>`${x.count}/4 个资源 · 90 天有效 · 与字幕缓存独立`,
+            unavailable:'引擎缓存不可用，将使用网络加载'
+        });
     }
     const formatCacheSize=bytes=>bytes===0?'0 B':bytes<1024?`${bytes} B`:bytes<MiB?`${(bytes/1024).toFixed(1)} KiB`:`${(bytes/MiB).toFixed(1)} MiB`;
     function appendCacheRow(parent,{label,read,clear,prompt,detail,unavailable}) {
         const row=node('div','settings cache-row'),controls=node('div','cache-controls'),size=node('span','cache-size','读取中…'),button=node('button','cache-clear','清空');
-        button.type='button';button.setAttribute('aria-label','清空'+label);size.setAttribute('aria-live','polite');
+        button.type='button';button.hidden=true;button.setAttribute('aria-label','清空'+label);size.setAttribute('aria-live','polite');
         controls.append(size,button);row.append(node('span','',label),controls);parent.append(row);
         let sequence=0;
         const refresh=async()=>{
             const generation=++sequence,x=await read();
             if(!size.isConnected||sequence!==generation)return;
-            size.textContent=x?formatCacheSize(x.bytes):'不可用';size.title=x?detail(x):unavailable;
+            size.textContent=x?formatCacheSize(x.bytes):'不可用';size.title=x?detail(x):unavailable;button.hidden=!x||!x.bytes;
         };
         void refresh();
         button.onclick=async()=>{
@@ -400,12 +413,13 @@ import { showProgress } from './progress.mjs';
         parent('外挂字幕', 'external', ext?.name || '');
         parent('繁简转换', 'conversion', ({ original: '原始字幕', simplified: '简体', traditional: '繁体' })[viewState.prefs.conversion]);
         const toolsEntry=button(root.exportJob?`字幕工具（${root.exportJob.percent??0}%） ›`:'字幕工具 ›',()=>navigateSettings('tools'));toolsEntry.dataset.toolsEntry='true';p.append(toolsEntry);
-        p.append(node('div', 'sep'), button('字幕设置 ›', () => navigateSettings('settings')), button(root.dualEnabled ? (s.owner?'关闭副字幕':'关闭主字幕') : '关闭字幕', () => closeByUser(s), !s.selection));
+        p.append(node('div', 'sep'), button('字幕设置 ›', () => navigateSettings('settings')));if(s.selection)p.append(button(root.dualEnabled ? (s.owner?'关闭副字幕':'关闭主字幕') : '关闭字幕', () => closeByUser(s)));
     }
     function renderTools(root,p) {
         const header=node('div','setting-head');header.append(button('‹ 字幕工具',()=>navigateSettings('main')));p.append(header);
         const exportEntry=button(exportEntryLabel(root.exportJob), () => { navigateSettings('export'); if(!root.meta&&!root.metaPromise)void metadata(root).catch(()=>{}); });exportEntry.dataset.exportEntry='true';p.append(exportEntry);
         const cacheEntry=button(cacheEntryLabel(root.exportJob),()=>{navigateSettings('cache');if(!root.meta&&!root.metaPromise)void metadata(root).catch(()=>{});});cacheEntry.dataset.cacheEntry='true';p.append(cacheEntry);
+        p.append(button('按视频及轨道管理缓存 ›',()=>{navigateSettings('cacheManage');if(!root.meta&&!root.metaPromise)void metadata(root).then(()=>{if(active(root)&&viewState.menuPage==='cacheManage')render();}).catch(()=>{});}));
     }
     function renderExport(root,p) {
         const head=node('div','setting-head'), back=button('‹ 导出字幕',()=>navigateSettings('tools'));
@@ -419,7 +433,8 @@ import { showProgress } from './progress.mjs';
         if(root.meta) {
             for(const t of root.meta.tracks) {
                 const role=root.selection===`embedded:${t.id}`?'（主字幕）':root.dualEnabled&&root.secondary.selection===`embedded:${t.id}`?'（副字幕）':'';
-                const b=button(title(t)+role+(!embeddedCodecSupported(t.codec)?'（暂不支持）':''),()=>void exportEmbedded(root,t.id));
+                if(!embeddedCodecSupported(t.codec)){list.append(node('div','head',title(t)+'（暂不支持）'));continue;}
+                const b=button(title(t)+role,()=>void exportEmbedded(root,t.id));
                 b.dataset.exportTrackId=t.id;b.dataset.supported=String(embeddedCodecSupported(t.codec));b.title=title(t);if(embeddedCodecSupported(t.codec))trackCacheRow(b,t.id);list.append(b);
             }
             if(!root.meta.tracks.length)list.append(node('div','head','无内嵌字幕'));
@@ -432,7 +447,7 @@ import { showProgress } from './progress.mjs';
         const state=node('div','export-status');state.dataset.cacheStatus='true';state.setAttribute('role','status');p.append(state);
         const list=node('div','export-list');p.append(list);
         if(root.meta){
-            for(const t of root.meta.tracks){const b=button(title(t)+(embeddedCodecSupported(t.codec)?'':'（暂不支持）'),()=>void prefetchEmbedded(root,t.id));b.dataset.cacheAction=String(t.id);b.dataset.supported=String(embeddedCodecSupported(t.codec));if(embeddedCodecSupported(t.codec))trackCacheRow(b,t.id);list.append(b);}
+            for(const t of root.meta.tracks){if(!embeddedCodecSupported(t.codec)){list.append(node('div','head',title(t)+'（暂不支持）'));continue;}const b=button(title(t),()=>void prefetchEmbedded(root,t.id));b.dataset.cacheAction=String(t.id);b.dataset.supported=String(embeddedCodecSupported(t.codec));if(embeddedCodecSupported(t.codec))trackCacheRow(b,t.id);list.append(b);}
             if(!root.meta.tracks.length)list.append(node('div','head','无内嵌字幕'));
         }else list.append(button(root.metaPromise?'正在检测内嵌字幕…':'检测 / 重试内嵌字幕',()=>void metadata(root).catch(()=>{})));
         exportStatus(root);
@@ -442,11 +457,12 @@ import { showProgress } from './progress.mjs';
             if (s.failedWindows?.size)
                 sub.append(button('重试加载字幕', () => retryWindow(s)), node('div', 'sep'));
             for (const t of s.meta.tracks) {
-                const b = button(title(t) + (!embeddedCodecSupported(t.codec) ? `（${t.codec} 暂不支持）` : ''), () => void embedded(s, t.id), s.selection === `embedded:${t.id}`);
+                if(!embeddedCodecSupported(t.codec)){sub.append(node('div','head',title(t)+`（${t.codec} 暂不支持）`));continue;}
+                if(otherSlot(s)?.selection===`embedded:${t.id}`)continue;
+                const b = button(title(t), () => void embedded(s, t.id), s.selection === `embedded:${t.id}`);
                 b.title = title(t);
                 b.dataset.trackId = t.id;
                 if(embeddedCodecSupported(t.codec))trackCacheRow(b,t.id);
-                b.disabled = otherSlot(s)?.selection === `embedded:${t.id}`;
                 sub.append(b);
             }
             if (!s.meta.tracks.length)
@@ -463,7 +479,7 @@ import { showProgress } from './progress.mjs';
         sub.append(button('从本地导入…', () => { cancelAuto(s); viewState.fileTarget=s; sh.querySelector('.file').click(); }), button('从网盘导入…', () => openCloud(s)));
         if (s.local.size || s.cloud.size)
             sub.append(node('div', 'sep'));
-        for (const [key, f] of [...s.local, ...s.cloud]) { const b=button(f.name, () => { s.localImport?.abort(); cancelAuto(s); void external(s, f.name, f.bytes, key).catch(e => status(s, e.message)); }, s.selection === key); b.disabled=otherSlot(s)?.selection===key;sub.append(b); }
+        for (const [key, f] of [...s.local, ...s.cloud]) { if(otherSlot(s)?.selection===key)continue; const b=button(f.name, () => { s.localImport?.abort(); cancelAuto(s); void external(s, f.name, f.bytes, key).catch(e => status(s, e.message)); }, s.selection === key); sub.append(b); }
         if (s.directoryCandidates === null && validFid(s.fid)) {
             if (s.directoryError) {
                 sub.append(node('div', 'sep'), button('重试读取同目录字幕', () => { void ensureDirectorySubtitles(rootSession(s), true).catch(() => {}); render(); }));
@@ -477,10 +493,10 @@ import { showProgress } from './progress.mjs';
         if (candidates.length) {
             sub.append(node('div', 'sep'), node('div', 'head', '同目录字幕'));
             for (const f of candidates) {
+                if(otherSlot(s)?.selection===`cloud:${f.fid}`)continue;
                 const b = button(f.file_name, () => void loadCloud(s, f), s.selection === 'cloud:' + f.fid);
                 b.title = f.file_name;
                 b.dataset.directoryFid = f.fid;
-                b.disabled=otherSlot(s)?.selection===`cloud:${f.fid}`;
                 sub.append(b);
             }
         }
