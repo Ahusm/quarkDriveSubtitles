@@ -2,6 +2,8 @@
 
 为夸克网盘网页播放器提供内嵌非分片 MP4 tx3g/WebVTT 字幕、外挂 SRT/VTT/ASS/SSA/TTML/DFXP 字幕、同目录匹配、双字幕、字幕记忆、繁简转换、ASS 原始特效、字号缩放、SRT 导出、轨道缓存状态、主动预缓存、自适应预加载。
 
+当前正式版：**v0.5.0**。详细安装及使用步骤见 [README.txt](README.txt)。
+
 ## 安装
 
 安装 Tampermonkey 等兼容的用户脚本管理器，导入仓库根目录的 [`quark-drive-subtitles.user.js`](quark-drive-subtitles.user.js)。安装文件为单个 JS。OpenCC 与可选 ASS 引擎资源仍按脚本中的固定版本加载；ASS 特效默认关闭。
@@ -20,8 +22,21 @@
 
 外挂字幕原始字节缓存上限为 32 个文件、32 MiB，优先淘汰闲置网盘字幕。正在使用和本地导入的字幕受保护。导入或下载失败时保留原字幕；可在设置中清理未使用外挂字幕。
 
+## 界面预览
+
+以下为真实 Chromium 中运行的插件截图，播放器及夸克 API 采用合成测试环境。
+
+| 字幕菜单 | 字幕设置 |
+| --- | --- |
+| ![字幕菜单](docs/images/01-menu.png) | ![字幕设置](docs/images/02-settings.png) |
+
+| 高级样式 | 字幕工具 |
+| --- | --- |
+| ![高级样式](docs/images/03-advanced.png) | ![字幕工具](docs/images/04-tools.png) |
+
 ## 版本记录
 
+- v0.5.0：基于通过用户实机验收的 beta.3 发布正式版，补充完整使用说明。
 - v0.5.0-beta.3：移除按视频及轨道管理缓存，简化界面文案，统一标题、状态和数值的字号与颜色。
 - v0.5.0-beta.2：主副 ASS 独立实时字号，条件隐藏设置，菜单自动关闭，滑块数值输入。
 - v0.5.0-beta.1：MP4 WebVTT、外挂 TTML/DFXP、外挂字幕资源管理。
@@ -73,7 +88,7 @@ python -m playwright install chromium
 npm run test:browser
 ```
 
-可设置环境变量 `QDS_CHROMIUM` 指定 Chromium 可执行文件、`QDS_BROWSER_WORKERS` 控制并发。测试使用合成 MP4、SRT、ASS 和模拟 Quark API、OpenCC、libass WASM 接口，不需要账号、Cookie 或真实视频地址；实际媒体播放、DOM、TextTrack、Canvas 与全屏容器由 Chromium 验证。真实环境验收项目：Quark 网页、libass WASM 字形渲染、跨标签页 IndexedDB 持久化。
+可设置环境变量 `QDS_CHROMIUM` 指定 Chromium 可执行文件、`QDS_BROWSER_WORKERS` 控制并发。测试使用合成 MP4、SRT、ASS 和模拟 Quark API、OpenCC、libass WASM 接口，不需要账号、Cookie 或真实视频地址；实际媒体播放、DOM、TextTrack、Canvas 与全屏容器由 Chromium 验证。v0.5.0 基于用户确认功能正常的 beta.3；自动化仍使用上述模拟依赖。
 
 ### 修改约定
 
@@ -83,6 +98,6 @@ npm run test:browser
 4. 修改版本时同步更新 `src/userscript.meta.js`、`package.json`，运行构建和测试。
 5. 每项功能完成后先测试、再独立提交源码、测试及生成后的 `quark-drive-subtitles.user.js`；沿用仓库作者配置，不擅自推送远程。
 6. 每完成三个功能，执行一次专项审查，检查模块耦合、扩展性、运行性能、内存和持久化存储占用；确认问题后修复、复测并独立提交。
-7. 对已验证的功能可直接提交，不将人工验收作为每项功能的必需步骤。明确区分真实环境和模拟测试结果。仅发布单文件安装产物。
+7. 对已验证的功能可直接提交，不将人工验收作为每项功能的必需步骤。明确区分真实环境和模拟测试结果。常规发布仅上传单文件安装产物；本次正式版按用户要求同时归档完整仓库。
 
 许可证：GPL-3.0，详见 [LICENSE](LICENSE)。
