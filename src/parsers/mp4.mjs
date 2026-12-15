@@ -1,3 +1,4 @@
+import { embeddedCodecSupported } from '../core/identity.mjs';
 import { MAX_META, MiB, assert, log, readRange } from '../core/transport.mjs';
 import { pool } from '../core/scheduling.mjs';
 import { diskEpoch, diskPut } from '../storage/subtitle-cache.mjs';
@@ -202,7 +203,31 @@ import { registerTimeline } from '../core/timeline.mjs';
         }
         return groups;
     }
-    function decode(a) {
+    // MP4 WebVTT samples hold simultaneous cues. Preserve their visible text
+    // and container timing; native style controls apply, not WebVTT CSS/regions.
+    function plainWebVtt(text){
+        const entities={amp:'&',lt:'<',gt:'>',nbsp:'\u00a0',lrm:'\u200e',rlm:'\u200f'};
+        return text.replace(/<\/?(?:b|i|u|c|v|ruby|rt|lang)(?=[.\s>])[^>]*>|<(?:\d+:)?\d{2}:\d{2}\.\d{3}>/gi,'').replace(/&(amp|lt|gt|nbsp|lrm|rlm);/g,(_,key)=>entities[key]).replace(/\r\n?/g,'\n');
+    }
+    function decodeWvtt(a){
+        assert(a.length>=8&&a.length<=65536,'WebVTT 样本长度异常');
+        const v=new DataView(a.buffer,a.byteOffset,a.byteLength),decoder=new TextDecoder('utf-8',{fatal:true}),out=[];
+        const strictBoxes=(start,end)=>{const list=boxes(v,start,end);assert((list.at(-1)?.end??start)===end,'WebVTT Box 不完整');return list;};
+        let gap=false;
+        for(const box of strictBoxes(0,v.byteLength)){
+            if(box.type==='vtte'){assert(box.data===box.end,'WebVTT 空样本异常');gap=true;continue;}
+            if(box.type==='vtta')continue;
+            assert(box.type==='vttc','WebVTT 样本包含未知 Box');
+            const payload=strictBoxes(box.data,box.end).filter(x=>x.type==='payl');assert(payload.length===1,'WebVTT 缺少或重复文本 Box');
+            const b=payload[0],text=plainWebVtt(decoder.decode(a.subarray(b.data,b.end)));
+            if(text.trim())out.push(text);
+        }
+        assert(!gap||!out.length,'WebVTT 空样本和文本冲突');
+        return out.join('\n');
+    }
+    function decode(a,codec='tx3g') {
+        if(codec==='wvtt')return decodeWvtt(a);
+        assert(codec==='tx3g','暂不支持该内嵌编码');
         assert(a.length >= 2, 'tx3g 数据不完整');
         const n = (a[0] << 8) | a[1];
         assert(n <= a.length - 2, 'tx3g 文本长度异常');
@@ -365,6 +390,6 @@ import { registerTimeline } from '../core/timeline.mjs';
         const value = await packMoov(buffer);
         return diskPut(key, value, (value instanceof ArrayBuffer ? value.byteLength : value.bytes.byteLength) + 256, epoch, fence);
     }
-    function indexTrack(meta, t) { assert(t.codec === 'tx3g' && t.scale > 0, '暂不支持该内嵌编码'); return registerTimeline(select(meta.v, t, samples(meta.v, t), meta.movieScale, 0, Infinity).list.sort((a, b) => a.start - b.start)); }
+    function indexTrack(meta, t) { assert(embeddedCodecSupported(t.codec) && t.scale > 0, '暂不支持该内嵌编码'); const list=select(meta.v, t, samples(meta.v, t), meta.movieScale, 0, Infinity).list.sort((a,b)=>a.start-b.start);if(t.codec!=='tx3g')for(const x of list)x.codec=t.codec;return registerTimeline(list); }
 
-export { ranges, decode, trackDescription, readMoov, parseMetadata, compactMoov, packMoov, unpackMoov, storeMoov, indexTrack };
+export { plainWebVtt, ranges, decode, trackDescription, readMoov, parseMetadata, compactMoov, packMoov, unpackMoov, storeMoov, indexTrack };

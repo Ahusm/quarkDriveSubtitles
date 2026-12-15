@@ -2,4 +2,6 @@
     const validFid = id => typeof id === 'string' && /^[a-f0-9]{32}$/i.test(id);
     const supported = name => /\.(srt|vtt|ass|ssa)$/i.test(name);
 
-export { validFid, supported };
+    const embeddedCodecSupported = codec => codec === 'tx3g' || codec === 'wvtt';
+
+export { validFid, supported, embeddedCodecSupported };

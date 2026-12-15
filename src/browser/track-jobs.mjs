@@ -1,3 +1,4 @@
+import { embeddedCodecSupported } from '../core/identity.mjs';
 import { active, rootSession } from './session-utils.mjs';
 import { runtimeState } from './runtime.mjs';
 import { metadata } from './embedded.mjs';
@@ -27,7 +28,7 @@ import { exportStatus } from '../ui/track-jobs.mjs';
         try {
             const fence=await diskFence();check();
             const m=await metadata(root);check();
-            const t=m.tracks.find(x=>x.id===id);assert(t?.codec==='tx3g','此字幕格式暂不支持导出');
+            const t=m.tracks.find(x=>x.id===id);assert(embeddedCodecSupported(t?.codec),'此字幕格式暂不支持导出');
             if(!root.indexes.has(id))root.indexes.set(id,indexTrack(m,t));
             let name=root.fileInfo?.file_name;
             if(!caching && !name && validFid(root.fid)) {

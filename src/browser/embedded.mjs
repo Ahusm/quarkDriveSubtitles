@@ -1,3 +1,4 @@
+import { embeddedCodecSupported } from '../core/identity.mjs';
 import { active, ensure, rootSession, status, title } from './session-utils.mjs';
 import { assetKey, diskDrop, diskFence, diskEpoch, diskGet, diskPut, windowKey } from '../storage/subtitle-cache.mjs';
 import { progressEnd, progressRetry, progressStart, progressUpdate } from '../ui/progress.mjs';
@@ -95,7 +96,7 @@ import { extract } from '../services/extraction.mjs';
         if (intent !== s.intent)
             return;
         const t = m.tracks.find(x => x.id === id);
-        assert(t && t.codec === 'tx3g', '此字幕格式暂不支持');
+        assert(t && embeddedCodecSupported(t.codec), '此字幕格式暂不支持');
         if (!s.indexes.has(id))
             s.indexes.set(id, indexTrack(m, t));
         try{activate(s, `embedded:${id}`, title(t), t.language);}finally{intent=s.intent;}

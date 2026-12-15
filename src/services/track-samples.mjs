@@ -59,7 +59,7 @@ import { decode } from '../parsers/mp4.mjs';
             const missing=batch.flatMap(n=>windows.get(n)).filter(x=>!raw.has(sampleKey(x)));
             await pool(exportRanges(missing),6,async g=>{
                 check();const a=await readRange(source,g.start,g.end,valid);check();
-                for(const x of g.samples)putRaw(sampleKey(x),decode(a.subarray(x.offset-g.start,x.offset-g.start+x.size)));
+                for(const x of g.samples)putRaw(sampleKey(x),decode(a.subarray(x.offset-g.start,x.offset-g.start+x.size),x.codec));
                 progress();
             });
             check();

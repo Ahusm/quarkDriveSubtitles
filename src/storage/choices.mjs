@@ -1,4 +1,4 @@
-import { supported, validFid } from '../core/identity.mjs';
+import { embeddedCodecSupported, supported, validFid } from '../core/identity.mjs';
 
     // ---- 08. Per-video choice persistence ----
     // Per-video choices are separate from the media cache and subtitle styling.
@@ -12,7 +12,7 @@ import { supported, validFid } from '../core/identity.mjs';
         if (x.kind === 'cloud')
             return validFid(x.fid) && typeof x.name === 'string' && x.name.length <= 1000 && supported(x.name);
         const t = x.track;
-        return x.kind === 'embedded' && Number.isSafeInteger(t?.id) && t.id > 0 && typeof t.language === 'string' && /^[a-z0-9-]{1,35}$/i.test(t.language) && typeof t.name === 'string' && t.name.length <= 300 && t.codec === 'tx3g';
+        return x.kind === 'embedded' && Number.isSafeInteger(t?.id) && t.id > 0 && typeof t.language === 'string' && /^[a-z0-9-]{1,35}$/i.test(t.language) && typeof t.name === 'string' && t.name.length <= 300 && embeddedCodecSupported(t.codec);
     }
     function readChoices(storage) {
         const out = { enabled: true, videos: {}, secondaryVideos: {} };
@@ -40,7 +40,7 @@ import { supported, validFid } from '../core/identity.mjs';
         // Track identities are meaningful only within the same video.
         if (!sameVideo || !validChoice(choice) || choice.kind !== 'embedded')
             return null;
-        const wanted = choice.track, eligible = tracks.filter(t => t.codec === 'tx3g'), describe = t => trackIdentity(t);
+        const wanted = choice.track, eligible = tracks.filter(t => embeddedCodecSupported(t.codec)&&t.codec===wanted.codec), describe = t => trackIdentity(t);
         const language = t => describe(t).language === wanted.language;
         const name = t => describe(t).name.toLowerCase() === wanted.name.toLowerCase();
         const exact = eligible.find(t => t.id === wanted.id && language(t) && name(t));

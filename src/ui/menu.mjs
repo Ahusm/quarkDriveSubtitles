@@ -1,3 +1,4 @@
+import { embeddedCodecSupported } from '../core/identity.mjs';
 import { trackCacheBadge, trackCacheRow, updateTrackCache } from './track-cache.mjs';
 import { HOST_ID, runtimeState } from '../browser/runtime.mjs';
 import { closeDialog, fitPanel, hideSub, isSettingsPage, navigateSettings, openCloud, scheduleHoverClose, setOpen } from './geometry.mjs';
@@ -333,7 +334,7 @@ import { showProgress } from './progress.mjs';
                 const del=button(`${formatCacheSize(e.bytes)} · 删除`,()=>void remove(e.asset,null));del.setAttribute('aria-label','删除'+name+'全部缓存');del.dataset.cacheDeleteAsset=e.asset;section.append(node('span','',name),del);list.append(section);
                 for(const t of e.tracks){
                     const track=current&&root.meta?.tracks.find(x=>x.id===t.id);
-                    const row=node('div','settings cache-row'),label=node('span','',track?title(track):`轨道 ${t.id}`);if(track?.codec==='tx3g')label.append(document.createElement('br'),trackCacheBadge(t.id));const delTrack=button(`${formatCacheSize(t.bytes)} · 删除`,()=>void remove(e.asset,t.id));delTrack.setAttribute('aria-label',`删除${name} ${track?title(track):'轨道 '+t.id}缓存`);delTrack.dataset.cacheDeleteTrack=String(t.id);delTrack.dataset.cacheAsset=e.asset;row.append(label,delTrack);
+                    const row=node('div','settings cache-row'),label=node('span','',track?title(track):`轨道 ${t.id}`);if(embeddedCodecSupported(track?.codec))label.append(document.createElement('br'),trackCacheBadge(t.id));const delTrack=button(`${formatCacheSize(t.bytes)} · 删除`,()=>void remove(e.asset,t.id));delTrack.setAttribute('aria-label',`删除${name} ${track?title(track):'轨道 '+t.id}缓存`);delTrack.dataset.cacheDeleteTrack=String(t.id);delTrack.dataset.cacheAsset=e.asset;row.append(label,delTrack);
                     row.title=`${t.windows} 个已存储窗口（不代表完整覆盖率）`;list.append(row);
                 }
             }
@@ -417,8 +418,8 @@ import { showProgress } from './progress.mjs';
         if(root.meta) {
             for(const t of root.meta.tracks) {
                 const role=root.selection===`embedded:${t.id}`?'（主字幕）':root.dualEnabled&&root.secondary.selection===`embedded:${t.id}`?'（副字幕）':'';
-                const b=button(title(t)+role+(t.codec!=='tx3g'?'（暂不支持）':''),()=>void exportEmbedded(root,t.id));
-                b.dataset.exportTrackId=t.id;b.dataset.supported=String(t.codec==='tx3g');b.title=title(t);if(t.codec==='tx3g')trackCacheRow(b,t.id);list.append(b);
+                const b=button(title(t)+role+(!embeddedCodecSupported(t.codec)?'（暂不支持）':''),()=>void exportEmbedded(root,t.id));
+                b.dataset.exportTrackId=t.id;b.dataset.supported=String(embeddedCodecSupported(t.codec));b.title=title(t);if(embeddedCodecSupported(t.codec))trackCacheRow(b,t.id);list.append(b);
             }
             if(!root.meta.tracks.length)list.append(node('div','head','无内嵌字幕'));
         } else list.append(button(root.metaPromise?'正在检测内嵌字幕…':'检测 / 重试内嵌字幕',()=>void metadata(root).catch(()=>{})));
@@ -430,7 +431,7 @@ import { showProgress } from './progress.mjs';
         const state=node('div','export-status');state.dataset.cacheStatus='true';state.setAttribute('role','status');p.append(state);
         const list=node('div','export-list');p.append(list);
         if(root.meta){
-            for(const t of root.meta.tracks){const b=button(title(t)+(t.codec==='tx3g'?'':'（暂不支持）'),()=>void prefetchEmbedded(root,t.id));b.dataset.cacheAction=String(t.id);b.dataset.supported=String(t.codec==='tx3g');if(t.codec==='tx3g')trackCacheRow(b,t.id);list.append(b);}
+            for(const t of root.meta.tracks){const b=button(title(t)+(embeddedCodecSupported(t.codec)?'':'（暂不支持）'),()=>void prefetchEmbedded(root,t.id));b.dataset.cacheAction=String(t.id);b.dataset.supported=String(embeddedCodecSupported(t.codec));if(embeddedCodecSupported(t.codec))trackCacheRow(b,t.id);list.append(b);}
             if(!root.meta.tracks.length)list.append(node('div','head','无内嵌字幕'));
         }else list.append(button(root.metaPromise?'正在检测内嵌字幕…':'检测 / 重试内嵌字幕',()=>void metadata(root).catch(()=>{})));
         exportStatus(root);
@@ -440,10 +441,10 @@ import { showProgress } from './progress.mjs';
             if (s.failedWindows?.size)
                 sub.append(button('重试加载字幕', () => retryWindow(s)), node('div', 'sep'));
             for (const t of s.meta.tracks) {
-                const b = button(title(t) + (t.codec !== 'tx3g' ? `（${t.codec} 暂不支持）` : ''), () => void embedded(s, t.id), s.selection === `embedded:${t.id}`);
+                const b = button(title(t) + (!embeddedCodecSupported(t.codec) ? `（${t.codec} 暂不支持）` : ''), () => void embedded(s, t.id), s.selection === `embedded:${t.id}`);
                 b.title = title(t);
                 b.dataset.trackId = t.id;
-                if(t.codec==='tx3g')trackCacheRow(b,t.id);
+                if(embeddedCodecSupported(t.codec))trackCacheRow(b,t.id);
                 b.disabled = otherSlot(s)?.selection === `embedded:${t.id}`;
                 sub.append(b);
             }

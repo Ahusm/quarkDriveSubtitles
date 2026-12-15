@@ -155,6 +155,8 @@
     // Pure file identity and supported external subtitle types.
     const validFid = id => typeof id === 'string' && /^[a-f0-9]{32}$/i.test(id);
     const supported = name => /\.(srt|vtt|ass|ssa)$/i.test(name);
+
+    const embeddedCodecSupported = codec => codec === 'tx3g' || codec === 'wvtt';
     // Module: core/scheduling.mjs
     // Do not start additional requests after a failed batch; wait for the outstanding
     // requests to settle before the caller can retry the same window.
@@ -728,7 +730,31 @@
         }
         return groups;
     }
-    function decode(a) {
+    // MP4 WebVTT samples hold simultaneous cues. Preserve their visible text
+    // and container timing; native style controls apply, not WebVTT CSS/regions.
+    function plainWebVtt(text){
+        const entities={amp:'&',lt:'<',gt:'>',nbsp:'\u00a0',lrm:'\u200e',rlm:'\u200f'};
+        return text.replace(/<\/?(?:b|i|u|c|v|ruby|rt|lang)(?=[.\s>])[^>]*>|<(?:\d+:)?\d{2}:\d{2}\.\d{3}>/gi,'').replace(/&(amp|lt|gt|nbsp|lrm|rlm);/g,(_,key)=>entities[key]).replace(/\r\n?/g,'\n');
+    }
+    function decodeWvtt(a){
+        assert(a.length>=8&&a.length<=65536,'WebVTT 样本长度异常');
+        const v=new DataView(a.buffer,a.byteOffset,a.byteLength),decoder=new TextDecoder('utf-8',{fatal:true}),out=[];
+        const strictBoxes=(start,end)=>{const list=boxes(v,start,end);assert((list.at(-1)?.end??start)===end,'WebVTT Box 不完整');return list;};
+        let gap=false;
+        for(const box of strictBoxes(0,v.byteLength)){
+            if(box.type==='vtte'){assert(box.data===box.end,'WebVTT 空样本异常');gap=true;continue;}
+            if(box.type==='vtta')continue;
+            assert(box.type==='vttc','WebVTT 样本包含未知 Box');
+            const payload=strictBoxes(box.data,box.end).filter(x=>x.type==='payl');assert(payload.length===1,'WebVTT 缺少或重复文本 Box');
+            const b=payload[0],text=plainWebVtt(decoder.decode(a.subarray(b.data,b.end)));
+            if(text.trim())out.push(text);
+        }
+        assert(!gap||!out.length,'WebVTT 空样本和文本冲突');
+        return out.join('\n');
+    }
+    function decode(a,codec='tx3g') {
+        if(codec==='wvtt')return decodeWvtt(a);
+        assert(codec==='tx3g','暂不支持该内嵌编码');
         assert(a.length >= 2, 'tx3g 数据不完整');
         const n = (a[0] << 8) | a[1];
         assert(n <= a.length - 2, 'tx3g 文本长度异常');
@@ -891,7 +917,7 @@
         const value = await packMoov(buffer);
         return diskPut(key, value, (value instanceof ArrayBuffer ? value.byteLength : value.bytes.byteLength) + 256, epoch, fence);
     }
-    function indexTrack(meta, t) { assert(t.codec === 'tx3g' && t.scale > 0, '暂不支持该内嵌编码'); return registerTimeline(select(meta.v, t, samples(meta.v, t), meta.movieScale, 0, Infinity).list.sort((a, b) => a.start - b.start)); }
+    function indexTrack(meta, t) { assert(embeddedCodecSupported(t.codec) && t.scale > 0, '暂不支持该内嵌编码'); const list=select(meta.v, t, samples(meta.v, t), meta.movieScale, 0, Infinity).list.sort((a,b)=>a.start-b.start);if(t.codec!=='tx3g')for(const x of list)x.codec=t.codec;return registerTimeline(list); }
     // Module: services/extraction.mjs
     // ---- 04. Range extraction and scheduling ----
     function priority(s, at) { return s.start <= at && s.end > at ? 0 : s.start > at ? 1 + s.start - at : 1e9 + at - s.end; }
@@ -924,7 +950,7 @@
             const a = await readRange(source, g.start, g.end), decoded = [];
             onRangeTiming(performance.now()-started);
             for (const s of g.samples)
-                decoded.push([sampleKey(s), decode(a.subarray(s.offset - g.start, s.offset - g.start + s.size))]);
+                decoded.push([sampleKey(s), decode(a.subarray(s.offset - g.start, s.offset - g.start + s.size),s.codec)]);
             for (const [k, text] of decoded)
                 cache.set(k, text);
             onBatch(result(decoded.flatMap(([k]) => byKey.get(k))));
@@ -989,7 +1015,7 @@
             const missing=batch.flatMap(n=>windows.get(n)).filter(x=>!raw.has(sampleKey(x)));
             await pool(exportRanges(missing),6,async g=>{
                 check();const a=await readRange(source,g.start,g.end,valid);check();
-                for(const x of g.samples)putRaw(sampleKey(x),decode(a.subarray(x.offset-g.start,x.offset-g.start+x.size)));
+                for(const x of g.samples)putRaw(sampleKey(x),decode(a.subarray(x.offset-g.start,x.offset-g.start+x.size),x.codec));
                 progress();
             });
             check();
@@ -1358,7 +1384,7 @@
         if (x.kind === 'cloud')
             return validFid(x.fid) && typeof x.name === 'string' && x.name.length <= 1000 && supported(x.name);
         const t = x.track;
-        return x.kind === 'embedded' && Number.isSafeInteger(t?.id) && t.id > 0 && typeof t.language === 'string' && /^[a-z0-9-]{1,35}$/i.test(t.language) && typeof t.name === 'string' && t.name.length <= 300 && t.codec === 'tx3g';
+        return x.kind === 'embedded' && Number.isSafeInteger(t?.id) && t.id > 0 && typeof t.language === 'string' && /^[a-z0-9-]{1,35}$/i.test(t.language) && typeof t.name === 'string' && t.name.length <= 300 && embeddedCodecSupported(t.codec);
     }
     function readChoices(storage) {
         const out = { enabled: true, videos: {}, secondaryVideos: {} };
@@ -1386,7 +1412,7 @@
         // Track identities are meaningful only within the same video.
         if (!sameVideo || !validChoice(choice) || choice.kind !== 'embedded')
             return null;
-        const wanted = choice.track, eligible = tracks.filter(t => t.codec === 'tx3g'), describe = t => trackIdentity(t);
+        const wanted = choice.track, eligible = tracks.filter(t => embeddedCodecSupported(t.codec)&&t.codec===wanted.codec), describe = t => trackIdentity(t);
         const language = t => describe(t).language === wanted.language;
         const name = t => describe(t).name.toLowerCase() === wanted.name.toLowerCase();
         const exact = eligible.find(t => t.id === wanted.id && language(t) && name(t));
@@ -2240,7 +2266,7 @@ function assFontReport(text,localNames){
         if (intent !== s.intent)
             return;
         const t = m.tracks.find(x => x.id === id);
-        assert(t && t.codec === 'tx3g', '此字幕格式暂不支持');
+        assert(t && embeddedCodecSupported(t.codec), '此字幕格式暂不支持');
         if (!s.indexes.has(id))
             s.indexes.set(id, indexTrack(m, t));
         try{activate(s, `embedded:${id}`, title(t), t.language);}finally{intent=s.intent;}
@@ -2375,7 +2401,7 @@ function assFontReport(text,localNames){
         try {
             const fence=await diskFence();check();
             const m=await metadata(root);check();
-            const t=m.tracks.find(x=>x.id===id);assert(t?.codec==='tx3g','此字幕格式暂不支持导出');
+            const t=m.tracks.find(x=>x.id===id);assert(embeddedCodecSupported(t?.codec),'此字幕格式暂不支持导出');
             if(!root.indexes.has(id))root.indexes.set(id,indexTrack(m,t));
             let name=root.fileInfo?.file_name;
             if(!caching && !name && validFid(root.fid)) {
@@ -3028,7 +3054,7 @@ function assFontReport(text,localNames){
         const state=coverageView(root),now=Date.now();
         if(state.epoch!==diskEpoch||state.asset!==root.diskAsset){state.counts.clear();state.disk=null;state.diskAt=0;state.epoch=diskEpoch;state.asset=root.diskAsset;}
         if(force||now-state.at>=1000){
-            for(const t of root.meta.tracks)if(t.codec==='tx3g'&&!state.keys.has(t.id)){
+            for(const t of root.meta.tracks)if(embeddedCodecSupported(t.codec)&&!state.keys.has(t.id)){
                 try {const idx=root.indexes.get(t.id)||indexTrack(root.meta,t);root.indexes.set(t.id,idx);state.indexes.set(t.id,idx);state.keys.set(t.id,coverageKeys(idx));}catch{}
             }
             paintTrackCoverage(root,state);state.at=now;
@@ -3378,7 +3404,7 @@ function assFontReport(text,localNames){
                 const del=button(`${formatCacheSize(e.bytes)} · 删除`,()=>void remove(e.asset,null));del.setAttribute('aria-label','删除'+name+'全部缓存');del.dataset.cacheDeleteAsset=e.asset;section.append(node('span','',name),del);list.append(section);
                 for(const t of e.tracks){
                     const track=current&&root.meta?.tracks.find(x=>x.id===t.id);
-                    const row=node('div','settings cache-row'),label=node('span','',track?title(track):`轨道 ${t.id}`);if(track?.codec==='tx3g')label.append(document.createElement('br'),trackCacheBadge(t.id));const delTrack=button(`${formatCacheSize(t.bytes)} · 删除`,()=>void remove(e.asset,t.id));delTrack.setAttribute('aria-label',`删除${name} ${track?title(track):'轨道 '+t.id}缓存`);delTrack.dataset.cacheDeleteTrack=String(t.id);delTrack.dataset.cacheAsset=e.asset;row.append(label,delTrack);
+                    const row=node('div','settings cache-row'),label=node('span','',track?title(track):`轨道 ${t.id}`);if(embeddedCodecSupported(track?.codec))label.append(document.createElement('br'),trackCacheBadge(t.id));const delTrack=button(`${formatCacheSize(t.bytes)} · 删除`,()=>void remove(e.asset,t.id));delTrack.setAttribute('aria-label',`删除${name} ${track?title(track):'轨道 '+t.id}缓存`);delTrack.dataset.cacheDeleteTrack=String(t.id);delTrack.dataset.cacheAsset=e.asset;row.append(label,delTrack);
                     row.title=`${t.windows} 个已存储窗口（不代表完整覆盖率）`;list.append(row);
                 }
             }
@@ -3462,8 +3488,8 @@ function assFontReport(text,localNames){
         if(root.meta) {
             for(const t of root.meta.tracks) {
                 const role=root.selection===`embedded:${t.id}`?'（主字幕）':root.dualEnabled&&root.secondary.selection===`embedded:${t.id}`?'（副字幕）':'';
-                const b=button(title(t)+role+(t.codec!=='tx3g'?'（暂不支持）':''),()=>void exportEmbedded(root,t.id));
-                b.dataset.exportTrackId=t.id;b.dataset.supported=String(t.codec==='tx3g');b.title=title(t);if(t.codec==='tx3g')trackCacheRow(b,t.id);list.append(b);
+                const b=button(title(t)+role+(!embeddedCodecSupported(t.codec)?'（暂不支持）':''),()=>void exportEmbedded(root,t.id));
+                b.dataset.exportTrackId=t.id;b.dataset.supported=String(embeddedCodecSupported(t.codec));b.title=title(t);if(embeddedCodecSupported(t.codec))trackCacheRow(b,t.id);list.append(b);
             }
             if(!root.meta.tracks.length)list.append(node('div','head','无内嵌字幕'));
         } else list.append(button(root.metaPromise?'正在检测内嵌字幕…':'检测 / 重试内嵌字幕',()=>void metadata(root).catch(()=>{})));
@@ -3475,7 +3501,7 @@ function assFontReport(text,localNames){
         const state=node('div','export-status');state.dataset.cacheStatus='true';state.setAttribute('role','status');p.append(state);
         const list=node('div','export-list');p.append(list);
         if(root.meta){
-            for(const t of root.meta.tracks){const b=button(title(t)+(t.codec==='tx3g'?'':'（暂不支持）'),()=>void prefetchEmbedded(root,t.id));b.dataset.cacheAction=String(t.id);b.dataset.supported=String(t.codec==='tx3g');if(t.codec==='tx3g')trackCacheRow(b,t.id);list.append(b);}
+            for(const t of root.meta.tracks){const b=button(title(t)+(embeddedCodecSupported(t.codec)?'':'（暂不支持）'),()=>void prefetchEmbedded(root,t.id));b.dataset.cacheAction=String(t.id);b.dataset.supported=String(embeddedCodecSupported(t.codec));if(embeddedCodecSupported(t.codec))trackCacheRow(b,t.id);list.append(b);}
             if(!root.meta.tracks.length)list.append(node('div','head','无内嵌字幕'));
         }else list.append(button(root.metaPromise?'正在检测内嵌字幕…':'检测 / 重试内嵌字幕',()=>void metadata(root).catch(()=>{})));
         exportStatus(root);
@@ -3485,10 +3511,10 @@ function assFontReport(text,localNames){
             if (s.failedWindows?.size)
                 sub.append(button('重试加载字幕', () => retryWindow(s)), node('div', 'sep'));
             for (const t of s.meta.tracks) {
-                const b = button(title(t) + (t.codec !== 'tx3g' ? `（${t.codec} 暂不支持）` : ''), () => void embedded(s, t.id), s.selection === `embedded:${t.id}`);
+                const b = button(title(t) + (!embeddedCodecSupported(t.codec) ? `（${t.codec} 暂不支持）` : ''), () => void embedded(s, t.id), s.selection === `embedded:${t.id}`);
                 b.title = title(t);
                 b.dataset.trackId = t.id;
-                if(t.codec==='tx3g')trackCacheRow(b,t.id);
+                if(embeddedCodecSupported(t.codec))trackCacheRow(b,t.id);
                 b.disabled = otherSlot(s)?.selection === `embedded:${t.id}`;
                 sub.append(b);
             }

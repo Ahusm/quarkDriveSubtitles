@@ -34,7 +34,7 @@ import { pool } from '../core/scheduling.mjs';
             const a = await readRange(source, g.start, g.end), decoded = [];
             onRangeTiming(performance.now()-started);
             for (const s of g.samples)
-                decoded.push([sampleKey(s), decode(a.subarray(s.offset - g.start, s.offset - g.start + s.size))]);
+                decoded.push([sampleKey(s), decode(a.subarray(s.offset - g.start, s.offset - g.start + s.size),s.codec)]);
             for (const [k, text] of decoded)
                 cache.set(k, text);
             onBatch(result(decoded.flatMap(([k]) => byKey.get(k))));

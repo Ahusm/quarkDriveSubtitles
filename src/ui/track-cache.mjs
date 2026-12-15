@@ -1,3 +1,4 @@
+import { embeddedCodecSupported } from '../core/identity.mjs';
 import { coverageKeys, coverageLabel, trackCoverage } from '../core/cache-coverage.mjs';
 import { diskCoverage, diskEpoch, diskRevision } from '../storage/subtitle-cache.mjs';
 import { indexTrack } from '../parsers/mp4.mjs';
@@ -43,7 +44,7 @@ import { viewState } from './style.mjs';
         const state=coverageView(root),now=Date.now();
         if(state.epoch!==diskEpoch||state.asset!==root.diskAsset){state.counts.clear();state.disk=null;state.diskAt=0;state.epoch=diskEpoch;state.asset=root.diskAsset;}
         if(force||now-state.at>=1000){
-            for(const t of root.meta.tracks)if(t.codec==='tx3g'&&!state.keys.has(t.id)){
+            for(const t of root.meta.tracks)if(embeddedCodecSupported(t.codec)&&!state.keys.has(t.id)){
                 try {const idx=root.indexes.get(t.id)||indexTrack(root.meta,t);root.indexes.set(t.id,idx);state.indexes.set(t.id,idx);state.keys.set(t.id,coverageKeys(idx));}catch{}
             }
             paintTrackCoverage(root,state);state.at=now;
